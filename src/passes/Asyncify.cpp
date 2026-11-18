@@ -1880,8 +1880,11 @@ struct Asyncify : public Pass {
                  "with another list.";
     }
 
-    if (allImportsCanChangeState && canIndirectChangeState &&
-        removeList.empty() && onlyList.empty()) {
+    if (hasArgument("asyncify-firebox-signal-polls")) {
+      if (!allImportsCanChangeState || !canIndirectChangeState ||
+          !removeList.empty() || !onlyList.empty()) {
+        Fatal() << "asyncify-firebox-signal-polls requires whole-module Asyncify";
+      }
       addFireboxSignalPolls(*module);
     }
 
