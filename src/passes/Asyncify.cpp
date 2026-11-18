@@ -1726,6 +1726,69 @@ private:
 
 } // anonymous namespace
 
+// The runtime's legacy JIT middleware adds loop polls after Asyncify. A
+// handler called by one of those polls can fork, but there is no rewind site
+// for the loop the signal interrupted. Emit the poll here so the ordinary
+// Asyncify analysis captures that site and its callers.
+static void addFireboxSignalPolls(Module& module) {
+  constexpr int throttle = 1024;
+  Name importModule;
+  for (const auto& function : module.functions) {
+    if (function->base == "__fbx_signal_poll" &&
+        (function->module == "wasix_32v1" || function->module == "wasix_64v1") &&
+        function->getSig() == Signature(Type::none, Type::i32)) {
+      importModule = function->module;
+      break;
+    }
+  }
+  if (!importModule) {
+    return;
+  }
+
+  const Name field("__fbx_signal_poll_asyncify");
+  Name poll = Names::getValidFunctionName(module, field);
+  Name budget = Names::getValidGlobalName(module, "__fbx_asyncify_poll_budget");
+  struct PollLoops : PostWalker<PollLoops> {
+    Builder builder;
+    Name poll;
+    Name budget;
+    bool inserted = false;
+
+    PollLoops(Module& module, Name poll, Name budget)
+      : builder(module), poll(poll), budget(budget) {}
+
+    void visitLoop(Loop* loop) {
+      auto* decrement = builder.makeGlobalSet(
+        budget, builder.makeBinary(SubInt32,
+                                   builder.makeGlobalGet(budget, Type::i32),
+                                   builder.makeConst(Literal(1))));
+      auto* reset =
+        builder.makeGlobalSet(budget, builder.makeConst(Literal(throttle)));
+      auto* call = builder.makeDrop(builder.makeCall(poll, {}, Type::i32));
+      auto* pollIfDue = builder.makeIf(
+        builder.makeUnary(EqZInt32, builder.makeGlobalGet(budget, Type::i32)),
+        builder.makeBlock({reset, call}));
+      loop->body = builder.makeBlock({decrement, pollIfDue, loop->body});
+      inserted = true;
+    }
+  } walker(module, poll, budget);
+  for (auto& function : module.functions) {
+    if (function->body) {
+      walker.walkFunction(function.get());
+    }
+  }
+  if (walker.inserted) {
+    Builder builder(module);
+    auto import = Builder::makeFunction(
+      poll, Type(Signature(Type::none, Type::i32), NonNullable, Inexact), {});
+    import->module = importModule;
+    import->base = field;
+    module.addFunction(std::move(import));
+    module.addGlobal(builder.makeGlobal(
+      budget, Type::i32, builder.makeConst(Literal(throttle)), Builder::Mutable));
+  }
+}
+
 static std::string getFullImportName(Name module, Name base) {
   return module.toString() + '.' + base.toString();
 }
@@ -1815,6 +1878,11 @@ struct Asyncify : public Pass {
     if (!onlyList.empty() && (!removeList.empty() || !addList.empty())) {
       Fatal() << "It makes no sense to use both an asyncify only-list together "
                  "with another list.";
+    }
+
+    if (allImportsCanChangeState && canIndirectChangeState &&
+        removeList.empty() && onlyList.empty()) {
+      addFireboxSignalPolls(*module);
     }
 
     auto canImportChangeState = [&](Name module, Name base) {
