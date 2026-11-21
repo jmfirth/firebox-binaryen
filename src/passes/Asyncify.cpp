@@ -1741,8 +1741,31 @@ static void addFireboxSignalPolls(Module& module) {
       break;
     }
   }
+  // Firebox: a requested poll that cannot be inserted is refused, never a
+  // silent no-op. The rewindable poll is a WASIX host import, so the module
+  // must already import the host poll of its own width; that import is the
+  // witness that the module was linked against a poll-aware libc and the
+  // namespace the new import goes in.
   if (!importModule) {
-    return;
+    for (const auto& function : module.functions) {
+      if (function->imported() && function->base == "__fbx_signal_poll" &&
+          (function->module == "wasix_32v1" ||
+           function->module == "wasix_64v1")) {
+        Fatal() << "asyncify-firebox-signal-polls: " << function->module
+                << ".__fbx_signal_poll is not () -> i32";
+      }
+      if (function->imported() && function->base == "__fbx_signal_poll") {
+        Fatal()
+          << "asyncify-firebox-signal-polls: the module imports "
+          << function->module << ".__fbx_signal_poll, not the WASIX "
+          << "host poll wasix_32v1/wasix_64v1.__fbx_signal_poll () -> i32; "
+             "a dynamically linked (PIC) module's poll binds through the "
+             "dynamic linker and is not supported";
+      }
+    }
+    Fatal() << "asyncify-firebox-signal-polls: the module does not import "
+               "wasix_32v1/wasix_64v1.__fbx_signal_poll () -> i32, so no "
+               "rewindable poll can be inserted";
   }
 
   const Name field("__fbx_signal_poll_asyncify");
@@ -1777,7 +1800,11 @@ static void addFireboxSignalPolls(Module& module) {
       walker.walkFunction(function.get());
     }
   }
-  if (walker.inserted) {
+  if (!walker.inserted) {
+    Fatal() << "asyncify-firebox-signal-polls: the module has no loop, so no "
+               "rewindable poll can be inserted";
+  }
+  {
     Builder builder(module);
     auto import = Builder::makeFunction(
       poll, Type(Signature(Type::none, Type::i32), NonNullable, Inexact), {});
@@ -1813,9 +1840,15 @@ struct Asyncify : public Pass {
     auto canIndirectChangeState = !hasArgument("asyncify-ignore-indirect");
     std::string removeListInput =
       getArgumentOrDefault("asyncify-removelist", "");
+    // Support old name for now to avoid immediate breakage TODO remove
+    // Firebox #Q9M: both names are read, and giving both is refused rather
+    // than silently ignoring the legacy one.
+    auto legacyRemoveListInput = getArgumentOrDefault("asyncify-blacklist", "");
     if (removeListInput.empty()) {
-      // Support old name for now to avoid immediate breakage TODO remove
-      removeListInput = getArgumentOrDefault("asyncify-blacklist", "");
+      removeListInput = legacyRemoveListInput;
+    } else if (!legacyRemoveListInput.empty()) {
+      Fatal() << "asyncify-removelist and its old name asyncify-blacklist "
+                 "were both given; only one would be used";
     }
     String::Split removeList(
       String::trim(read_possible_response_file(removeListInput)),
@@ -1824,9 +1857,13 @@ struct Asyncify : public Pass {
                             getArgumentOrDefault("asyncify-addlist", ""))),
                           String::Split::NewLineOr(","));
     std::string onlyListInput = getArgumentOrDefault("asyncify-onlylist", "");
+    // Support old name for now to avoid immediate breakage TODO remove
+    auto legacyOnlyListInput = getArgumentOrDefault("asyncify-whitelist", "");
     if (onlyListInput.empty()) {
-      // Support old name for now to avoid immediate breakage TODO remove
-      onlyListInput = getArgumentOrDefault("asyncify-whitelist", "");
+      onlyListInput = legacyOnlyListInput;
+    } else if (!legacyOnlyListInput.empty()) {
+      Fatal() << "asyncify-onlylist and its old name asyncify-whitelist "
+                 "were both given; only one would be used";
     }
     String::Split onlyList(
       String::trim(read_possible_response_file(onlyListInput)),
@@ -1841,27 +1878,56 @@ struct Asyncify : public Pass {
     auto secondaryMemory = hasArgument("asyncify-in-secondary-memory");
     auto propagateAddList = hasArgument("asyncify-propagate-addlist");
 
+    // Firebox #Q9M: the memory arguments are read whatever the module looks
+    // like, and a value that cannot apply is refused rather than ignored.
+    auto secondaryMemorySizeGiven =
+      hasArgument("asyncify-secondary-memory-size");
+    auto secondaryMemorySizeString =
+      getArgumentOrDefault("asyncify-secondary-memory-size", "1");
+    auto memoryGiven = hasArgument("asyncify-memory");
+    auto asyncifyMemoryValue =
+      getArgumentOrDefault("asyncify-memory", "memory");
+    if (secondaryMemorySizeGiven && !secondaryMemory) {
+      Fatal() << "asyncify-secondary-memory-size applies only with "
+                 "asyncify-in-secondary-memory";
+    }
+    if (memoryGiven && secondaryMemory) {
+      Fatal() << "asyncify-memory and asyncify-in-secondary-memory were both "
+                 "given; the secondary memory would be used";
+    }
+    // The memory named by asyncify-memory: an exported memory of that name,
+    // or, in a module with one memory, that memory imported under that name.
+    auto findNamedMemory = [&]() -> Name {
+      for (auto& theExport : module->exports) {
+        if (theExport->kind == ExternalKind::Memory &&
+            theExport->name == asyncifyMemoryValue) {
+          return *theExport->getInternalName();
+        }
+      }
+      if (module->memories.size() == 1 && module->memories[0]->imported() &&
+          module->memories[0]->base == asyncifyMemoryValue) {
+        return module->memories[0]->name;
+      }
+      return Name();
+    };
+
     // Ensure there is a memory, as we need it.
 
     if (secondaryMemory) {
-      auto secondaryMemorySizeString =
-        getArgumentOrDefault("asyncify-secondary-memory-size", "1");
       Address secondaryMemorySize = std::stoi(secondaryMemorySizeString);
       asyncifyMemory = createSecondaryMemory(module, secondaryMemorySize);
     } else {
-      if (module->memories.size() <= 1) {
+      if (memoryGiven) {
+        asyncifyMemory = findNamedMemory();
+        if (!asyncifyMemory) {
+          Fatal() << "asyncify-memory@" << asyncifyMemoryValue
+                  << " names no memory of this module";
+        }
+      } else if (module->memories.size() <= 1) {
         MemoryUtils::ensureExists(module);
         asyncifyMemory = module->memories[0]->name;
       } else {
-        auto asyncifyMemoryValue =
-          getArgumentOrDefault("asyncify-memory", "memory");
-        for (auto& theExport : module->exports) {
-          if (theExport->kind == ExternalKind::Memory &&
-              theExport->name == asyncifyMemoryValue) {
-            asyncifyMemory = *theExport->getInternalName();
-            break;
-          }
-        }
+        asyncifyMemory = findNamedMemory();
         if (!asyncifyMemory) {
           Fatal() << "Please specify which of the multiple memories to use, "
                      "with --pass-arg=asyncify-memory@memory";

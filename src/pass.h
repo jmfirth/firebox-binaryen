@@ -18,7 +18,10 @@
 #define wasm_pass_h
 
 #include <functional>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "support/mixed_arena.h"
@@ -135,6 +138,20 @@ struct InliningOptions {
 // example, we should not change an exported function's signature, as the
 // outside may need that type to properly call the export.
 enum class WorldMode { Open, Closed };
+
+// Firebox #Q9M: which pass arguments the passes of one tool invocation read.
+// Shared by every copy of the PassOptions it started from (runners copy their
+// options, nested runners copy their parent's, and function-parallel passes
+// read them on worker threads), so one invocation's reads never leak into
+// another's.
+struct PassArgumentUsage {
+  std::mutex mutex;
+  // Global argument keys a pass asked about.
+  std::unordered_set<std::string> queried;
+  // Passes that read their own instance argument (`--foo=ARG`, or
+  // `--pass-arg=foo@ARG` given after `--foo`).
+  std::unordered_set<std::string> passArgumentsRead;
+};
 
 struct PassOptions {
   friend Pass;
@@ -266,19 +283,25 @@ struct PassOptions {
     return PassOptions(); // defaults are to not optimize
   }
 
-  // Firebox #Q9M: the keys of `arguments` that had no possible effect, in
-  // sorted order. A key is used when a pass read it, or when it is a known
-  // argument of a pass that ran (a pass may return before reading an argument
-  // that does not apply to this module). Anything else is a misspelled or
-  // unsupported opt-in, or an opt-in to a pass that never ran, and a tool that
-  // accepts it silently emits output the caller did not ask for. Tools call
-  // this after running their passes and refuse a non-empty result.
+  // Firebox #Q9M: the keys of `arguments` that no pass read, in sorted order.
+  // A pass reads every argument it accepts before deciding whether the module
+  // gives it anything to do, and refuses a value it cannot apply, so an unread
+  // key is a misspelled or unsupported opt-in, or an opt-in to a pass that
+  // never ran. A tool that accepted it would silently emit output the caller
+  // did not ask for. Tools call this after running their passes and refuse a
+  // non-empty result before writing anything.
   std::vector<std::string> getUnusedArguments() const;
 
+  // Firebox #Q9M: whether a pass named `passName` read its own instance
+  // argument. Tools refuse an instance argument its pass never read.
+  bool passArgumentWasRead(const std::string& passName) const;
+
+  std::shared_ptr<PassArgumentUsage> argumentUsage =
+    std::make_shared<PassArgumentUsage>();
+
 private:
-  // Records `key` as read, process-wide: passes read from copies of these
-  // options, possibly on worker threads.
-  static void noteArgumentQueried(const std::string& key);
+  void noteArgumentQueried(const std::string& key) const;
+  void notePassArgumentRead(const std::string& passName) const;
 
   bool hasArgument(std::string key) {
     noteArgumentQueried(key);

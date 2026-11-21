@@ -131,6 +131,8 @@ struct StackCheck : public Pass {
   bool addsEffects() override { return true; }
 
   void run(Module* module) override {
+    // Read before deciding there is nothing to do (Firebox #Q9M).
+    auto handlerName = getArgumentOrDefault("stack-check-handler", "");
     Global* stackPointer = getStackPointerGlobal(*module);
     if (!stackPointer) {
       BYN_DEBUG(std::cerr << "no stack pointer found\n");
@@ -142,7 +144,6 @@ struct StackCheck : public Pass {
     auto stackLimitName = Names::getValidGlobalName(*module, "__stack_limit");
 
     Name handler;
-    auto handlerName = getArgumentOrDefault("stack-check-handler", "");
     if (handlerName != "") {
       handler = handlerName;
       importStackOverflowHandler(

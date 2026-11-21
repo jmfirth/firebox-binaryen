@@ -230,13 +230,15 @@ private:
 
 struct Directize : public Pass {
   void run(Module* module) override {
+    // TODO: consider a per-table option here
+    // Read before deciding there is nothing to do, so a tool can tell an
+    // accepted argument from an ignored one (Firebox #Q9M).
+    auto initialContentsImmutable =
+      hasArgument("directize-initial-contents-immutable");
+
     if (module->tables.empty()) {
       return;
     }
-
-    // TODO: consider a per-table option here
-    auto initialContentsImmutable =
-      hasArgument("directize-initial-contents-immutable");
 
     auto tables =
       TableUtils::computeTableInfo(*module, initialContentsImmutable);

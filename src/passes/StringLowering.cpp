@@ -212,6 +212,9 @@ struct StringLowering : public StringGathering {
   }
 
   void run(Module* module) override {
+    // Read before deciding there is nothing to do (Firebox #Q9M).
+    stringConstsModule =
+      getArgumentOrDefault("string-constants-module", WasmStringConstsModule);
     if (!module->features.has(FeatureSet::Strings)) {
       return;
     }
@@ -235,9 +238,9 @@ struct StringLowering : public StringGathering {
     module->features.disable(FeatureSet::Strings);
   }
 
+  Name stringConstsModule;
+
   void makeImports(Module* module) {
-    Name stringConstsModule =
-      getArgumentOrDefault("string-constants-module", WasmStringConstsModule);
     Index jsonImportIndex = 0;
     std::stringstream json;
     bool first = true;

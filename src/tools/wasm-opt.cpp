@@ -23,6 +23,7 @@
 
 #include "execution-results.h"
 #include "fuzzing.h"
+#include "ir/module-utils.h"
 #include "optimization-options.h"
 #include "pass.h"
 #include "shell-interface.h"
@@ -387,29 +388,22 @@ For more on how to optimize effectively, see
     }
   }
 
+  // Firebox #Q9M: every file is written only after the pass-argument check
+  // below, so a refused invocation leaves nothing behind. The wrappers and the
+  // extra-fuzz binary describe the module before optimization, so capture
+  // them now and write them after the check.
+  std::string specWrapper;
   if (emitSpecWrapper.size() > 0) {
-    std::ofstream outfile;
-    outfile.open(wasm::Path::to_path(emitSpecWrapper), std::ofstream::out);
-    outfile << generateSpecWrapper(wasm);
-    outfile.close();
+    specWrapper = generateSpecWrapper(wasm);
   }
+  std::string wasm2cWrapper;
   if (emitWasm2CWrapper.size() > 0) {
-    std::ofstream outfile;
-    outfile.open(wasm::Path::to_path(emitWasm2CWrapper), std::ofstream::out);
-    outfile << generateWasm2CWrapper(wasm);
-    outfile.close();
+    wasm2cWrapper = generateWasm2CWrapper(wasm);
   }
-
-  std::string firstOutput;
-
+  std::unique_ptr<Module> beforeOpts;
   if (extraFuzzCommand.size() > 0 && options.extra.contains("output")) {
-    BYN_TRACE("writing binary before opts, for extra fuzz command...\n");
-    ModuleWriter writer(options.passOptions);
-    writer.setBinary(emitBinary);
-    writer.setDebugInfo(options.passOptions.debugInfo);
-    options.write(writer, wasm, options.extra["output"]);
-    firstOutput = runCommand(extraFuzzCommand);
-    std::cout << "[extra-fuzz-command first output:]\n" << firstOutput << '\n';
+    beforeOpts = std::make_unique<Module>();
+    ModuleUtils::copyModule(wasm, *beforeOpts);
   }
 
   bool translateToExnref = wasm.features.hasExceptionHandling() && emitExnref;
@@ -471,14 +465,50 @@ For more on how to optimize effectively, see
   // argument given to a build without that pass) exits 0 with output that
   // silently lacks the requested transform. Refusing before any output is
   // written makes that failure loud.
-  if (auto unused = options.passOptions.getUnusedArguments(); !unused.empty()) {
-    std::string keys;
-    for (auto& key : unused) {
-      keys += (keys.empty() ? "" : ", ") + key;
+  {
+    auto unused = options.passOptions.getUnusedArguments();
+    for (auto& info : options.passes) {
+      // An instance argument (`--foo=ARG`, `--pass-arg=foo@ARG`) its pass
+      // never read: the pass ignores it, or was skipped.
+      if (info.argument &&
+          !options.passOptions.passArgumentWasRead(info.name)) {
+        unused.push_back(info.name + "=" + *info.argument);
+      }
     }
-    Fatal() << "unknown or unused pass argument(s): " << keys
-            << " (no pass that ran reads them; refusing rather than "
-               "ignoring them)";
+    if (!unused.empty()) {
+      std::string keys;
+      for (auto& key : unused) {
+        keys += (keys.empty() ? "" : ", ") + key;
+      }
+      Fatal() << "unknown or unused pass argument(s): " << keys
+              << " (no pass that ran reads them; refusing rather than "
+                 "ignoring them)";
+    }
+  }
+
+  if (emitSpecWrapper.size() > 0) {
+    std::ofstream outfile;
+    outfile.open(wasm::Path::to_path(emitSpecWrapper), std::ofstream::out);
+    outfile << specWrapper;
+    outfile.close();
+  }
+  if (emitWasm2CWrapper.size() > 0) {
+    std::ofstream outfile;
+    outfile.open(wasm::Path::to_path(emitWasm2CWrapper), std::ofstream::out);
+    outfile << wasm2cWrapper;
+    outfile.close();
+  }
+
+  std::string firstOutput;
+
+  if (beforeOpts) {
+    BYN_TRACE("writing binary before opts, for extra fuzz command...\n");
+    ModuleWriter writer(options.passOptions);
+    writer.setBinary(emitBinary);
+    writer.setDebugInfo(options.passOptions.debugInfo);
+    options.write(writer, *beforeOpts, options.extra["output"]);
+    firstOutput = runCommand(extraFuzzCommand);
+    std::cout << "[extra-fuzz-command first output:]\n" << firstOutput << '\n';
   }
 
   if (fuzzExecAfter) {
