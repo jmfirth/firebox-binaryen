@@ -21,11 +21,15 @@
 #ifndef wasm_wasm_io_h
 #define wasm_wasm_io_h
 
+#include <functional>
+
 #include "pass.h"
 #include "support/file.h"
 #include "wasm.h"
 
 namespace wasm {
+
+class BufferWithRandomAccess;
 
 class ModuleIOBase {
 protected:
@@ -95,6 +99,10 @@ class ModuleWriter : public ModuleIOBase {
   std::string symbolMap;
   std::string sourceMapFilename;
   std::string sourceMapUrl;
+  std::function<void(const std::vector<char>&)> binaryCheck;
+
+  void writeBinary(Module& wasm,
+                   const std::function<void(BufferWithRandomAccess&)>& emit);
 
 public:
   // Writing defaults to not storing the names section. Storing it is a user-
@@ -112,6 +120,12 @@ public:
     sourceMapUrl = sourceMapUrl_;
   }
   void setEmitModuleName(bool set) { emitModuleName = set; }
+  // Firebox: a check of the exact bytes a binary write to a named file will
+  // write, run before that file is opened, so a check that refuses (with
+  // Fatal) leaves the file untouched.
+  void setBinaryCheck(std::function<void(const std::vector<char>&)> check) {
+    binaryCheck = std::move(check);
+  }
 
   // write text
   void writeText(Module& wasm, Output& output);

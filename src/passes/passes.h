@@ -17,6 +17,12 @@
 #ifndef wasm_passes_h
 #define wasm_passes_h
 
+#include <cstdint>
+#include <vector>
+
+#include "support/index.h"
+#include "wasm-features.h"
+
 namespace wasm {
 
 class Pass;
@@ -27,12 +33,27 @@ Pass* createAbstractTypeRefiningPass();
 Pass* createAlignmentLoweringPass();
 Pass* createAsyncifyPass();
 // Firebox: refuse a module that asked for asyncify-firebox-signal-polls unless
-// its final bytes keep the width-matched rewindable poll import and budget that
-// the insertion in this process created, and every path of every loop that can
-// iterate polls (directly, or through the budget that polls at least once every
-// throttle iterations). Tools call this after their last pass, in the
-// invocation that inserted the polls.
-void certifyFireboxSignalPolls(Module& module);
+// it keeps the width-matched rewindable poll import and budget that the
+// insertion in this process created, every path of every loop that can iterate
+// polls (directly, or through the budget that polls at least once every
+// throttle iterations), and so does every path from the entry of a function
+// that may lie on a call cycle to a call. Tools call this after their last
+// pass, in the invocation that inserted the polls; it returns the binary
+// indexes of the poll, the budget and Asyncify's state, with which
+// certifyFireboxSignalPollBytes then reads the bytes that are written.
+struct FireboxPollCertificate {
+  Index poll;
+  Index budget;
+  Index state;
+  int32_t throttle;
+};
+FireboxPollCertificate certifyFireboxSignalPolls(Module& module);
+// Firebox: read `bytes` back as a module and certify it as above. Writing can
+// still transform the code (Stack IR optimization), so the bytes are what is
+// certified last.
+void certifyFireboxSignalPollBytes(const std::vector<char>& bytes,
+                                   FeatureSet features,
+                                   const FireboxPollCertificate& certificate);
 Pass* createAvoidReinterpretsPass();
 Pass* createCoalesceLocalsPass();
 Pass* createCoalesceLocalsWithLearningPass();

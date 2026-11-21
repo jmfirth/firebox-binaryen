@@ -20,6 +20,7 @@
 //
 
 #include <memory>
+#include <optional>
 
 #include "execution-results.h"
 #include "fuzzing.h"
@@ -509,8 +510,9 @@ For more on how to optimize effectively, see
 
   // Firebox: a requested rewindable poll is certified on the final module,
   // after every pass, not at insertion: a later pass can remove polled code.
+  std::optional<FireboxPollCertificate> fireboxCertificate;
   if (options.passOptions.arguments.contains("asyncify-firebox-signal-polls")) {
-    certifyFireboxSignalPolls(wasm);
+    fireboxCertificate = certifyFireboxSignalPolls(wasm);
   }
 
   OutputStaging::commit();
@@ -571,6 +573,14 @@ For more on how to optimize effectively, see
     ModuleWriter writer(options.passOptions);
     writer.setBinary(emitBinary);
     writer.setDebugInfo(options.passOptions.debugInfo);
+    // Firebox: writing runs Stack IR optimization, so the bytes written are
+    // certified again, before the output file is opened.
+    if (fireboxCertificate) {
+      writer.setBinaryCheck([&](const std::vector<char>& bytes) {
+        certifyFireboxSignalPollBytes(
+          bytes, wasm.features, *fireboxCertificate);
+      });
+    }
     if (outputSourceMapFilename.size()) {
       writer.setSourceMapFilename(outputSourceMapFilename);
       writer.setSourceMapUrl(outputSourceMapUrl);

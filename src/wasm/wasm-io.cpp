@@ -138,6 +138,12 @@ void ModuleWriter::writeText(Module& wasm, std::string filename) {
 }
 
 void ModuleWriter::writeBinary(Module& wasm, Output& output) {
+  writeBinary(wasm,
+              [&](BufferWithRandomAccess& buffer) { buffer.writeTo(output); });
+}
+
+void ModuleWriter::writeBinary(
+  Module& wasm, const std::function<void(BufferWithRandomAccess&)>& emit) {
   BufferWithRandomAccess buffer;
   WasmBinaryWriter writer(&wasm, buffer, options);
   // if debug info is used, then we want to emit the names section
@@ -159,7 +165,7 @@ void ModuleWriter::writeBinary(Module& wasm, Output& output) {
     writer.setSymbolMap(symbolMap);
   }
   writer.write();
-  buffer.writeTo(output);
+  emit(buffer);
   if (sourceMapStream) {
     sourceMapStream->close();
   }
@@ -167,8 +173,13 @@ void ModuleWriter::writeBinary(Module& wasm, Output& output) {
 
 void ModuleWriter::writeBinary(Module& wasm, std::string filename) {
   BYN_TRACE("writing binary to " << filename << "\n");
-  Output output(filename, Flags::Binary);
-  writeBinary(wasm, output);
+  writeBinary(wasm, [&](BufferWithRandomAccess& buffer) {
+    if (binaryCheck) {
+      binaryCheck(std::vector<char>(buffer.begin(), buffer.end()));
+    }
+    Output output(filename, Flags::Binary);
+    buffer.writeTo(output);
+  });
 }
 
 void ModuleWriter::write(Module& wasm, Output& output) {

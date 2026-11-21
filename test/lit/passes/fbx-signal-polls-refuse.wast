@@ -57,6 +57,20 @@
 ;; RUN: echo '(module (import "wasix_32v1" "__fbx_signal_poll" (func (result i32))) (import "asyncify" "start_unwind" (func (param i32))) (memory 1) (func (param i32) (loop $l (br_if $l (local.get 0)))))' > %t.asy.wat
 ;; RUN: not wasm-opt %t.asy.wat --asyncify --pass-arg=asyncify-firebox-signal-polls -o %t.asy.out 2>&1 | filecheck %s --check-prefix=ASYIMP
 
+;; With polls, asyncify-export-globals is refused: it would export Asyncify's
+;; state, which the certificate reads as zero.
+;; RUN: echo '(module (import "wasix_32v1" "__fbx_signal_poll" (func (result i32))) (memory 1) (func (param i32) (loop $l (br_if $l (local.get 0)))))' > %t.eg.wat
+;; RUN: not wasm-opt %t.eg.wat --asyncify --pass-arg=asyncify-firebox-signal-polls --pass-arg=asyncify-export-globals -o %t.eg.out 2>&1 | filecheck %s --check-prefix=EXPGLOB
+;; RUN: not test -e %t.eg.out
+
+;; Recursion iterates with no loop: a function on a cycle of direct calls, and
+;; one an indirect call can reach, poll at their entry, and a module whose only
+;; iteration is recursion is accepted.
+;; RUN: echo '(module (import "wasix_32v1" "__fbx_signal_poll" (func (result i32))) (memory 1) (func $fib (param $n i32) (result i32) (if (result i32) (i32.lt_s (local.get $n) (i32.const 2)) (then (local.get $n)) (else (i32.add (call $fib (i32.sub (local.get $n) (i32.const 1))) (call $fib (i32.sub (local.get $n) (i32.const 2))))))))' > %t.rec.wat
+;; RUN: wasm-opt %t.rec.wat --asyncify --pass-arg=asyncify-firebox-signal-polls -S -o - | filecheck %s --check-prefix=REC
+;; RUN: echo '(module (import "wasix_32v1" "__fbx_signal_poll" (func (result i32))) (memory 1) (type $t (func (param i32))) (table 1 funcref) (elem (i32.const 0) $walk) (func $walk (type $t) (param $n i32) (if (local.get $n) (then (call_indirect (type $t) (i32.sub (local.get $n) (i32.const 1)) (i32.const 0))))) (func (export "go") (param i32) (call $walk (local.get 0))))' > %t.ind.wat
+;; RUN: wasm-opt %t.ind.wat --asyncify --pass-arg=asyncify-firebox-signal-polls -S -o - | filecheck %s --check-prefix=IND
+
 ;; The positive control: the WASIX import of the module's width and a loop.
 ;; RUN: echo '(module (import "wasix_64v1" "__fbx_signal_poll" (func (result i32))) (memory i64 1) (func (param i32) (loop $l (br_if $l (local.get 0)))))' > %t.ok64.wat
 ;; RUN: wasm-opt %t.ok64.wat --enable-memory64 --asyncify --pass-arg=asyncify-firebox-signal-polls -S -o - | filecheck %s --check-prefix=OK64
@@ -64,7 +78,7 @@
 ;; ENV: the module imports env.__fbx_signal_poll, not the WASIX host poll
 ;; NONE: the module does not import wasix_32v1/wasix_64v1.__fbx_signal_poll () -> i32
 ;; SIG: wasix_32v1.__fbx_signal_poll is not () -> i32
-;; NOLOOP: the module has no loop, so no rewindable poll can be inserted
+;; NOLOOP: the module has no loop and no function that may lie on a call cycle, so no rewindable poll can be inserted
 ;; OK64: (import "wasix_64v1" "__fbx_signal_poll_asyncify"
 ;; X32: the module imports wasix_32v1.__fbx_signal_poll, but its memory is i64, whose poll is wasix_64v1.__fbx_signal_poll
 ;; X64: the module imports wasix_64v1.__fbx_signal_poll, but its memory is i32, whose poll is wasix_32v1.__fbx_signal_poll
@@ -75,6 +89,14 @@
 ;; TAIL: makes a tail call, which can iterate without a loop, so no loop poll bounds it
 ;; ASYIMP: the module imports asyncify.start_unwind, so it could change Asyncify's state
 ;; OK32: (import "wasix_32v1" "__fbx_signal_poll_asyncify"
+;; EXPGLOB: asyncify-export-globals would export Asyncify's state
+;; REC: (func $fib
+;; REC: (global.set $__fbx_asyncify_poll_budget
+;; REC: (call $__fbx_signal_poll_asyncify)
+;; REC: (call $fib
+;; IND: (func $walk
+;; IND: (call $__fbx_signal_poll_asyncify)
+;; IND: (call_indirect
 
 (module
   (import "wasix_32v1" "__fbx_signal_poll" (func $poll (result i32)))

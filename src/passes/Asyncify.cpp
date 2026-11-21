@@ -355,8 +355,10 @@
 #include "ir/utils.h"
 #include "pass.h"
 #include "passes/pass-utils.h"
+#include "passes/passes.h"
 #include "support/file.h"
 #include "support/string.h"
+#include "wasm-binary.h"
 #include "wasm-builder.h"
 #include "wasm.h"
 
@@ -1776,6 +1778,149 @@ Name firstFireboxTailCall(Module& module) {
   return Name();
 }
 
+// Firebox: the defined functions that may lie on a call cycle, so recursion
+// can iterate through them with no loop. The set is conservative, and every
+// cycle passes through at least one member:
+//  - a function in a cycle of direct calls (a self-call included);
+//  - a function whose address is taken (in an element segment, or by a
+//    `ref.func` anywhere): an indirect call, a `call_ref`, a continuation, or a
+//    host holding the reference can reach it, and that edge can close a cycle;
+//  - an exported function, which the host can call again while it runs.
+// A function that makes no call (other than to `poll`, the poll the insertion
+// adds) cannot lie on a cycle and is left out.
+std::unordered_set<Name> fireboxCycleFunctions(Module& module, Name poll) {
+  std::vector<Function*> defined;
+  std::unordered_map<Name, Index> indexOf;
+  for (auto& function : module.functions) {
+    if (!function->imported()) {
+      indexOf[function->name] = defined.size();
+      defined.push_back(function.get());
+    }
+  }
+  struct Scan : PostWalker<Scan> {
+    Name poll;
+    bool calls = false;
+    std::vector<Name> callees;
+    std::vector<Name> taken;
+    void visitCall(Call* curr) {
+      if (curr->target != poll) {
+        calls = true;
+        callees.push_back(curr->target);
+      }
+    }
+    void visitCallIndirect(CallIndirect* curr) { calls = true; }
+    void visitCallRef(CallRef* curr) { calls = true; }
+    void visitResume(Resume* curr) { calls = true; }
+    void visitResumeThrow(ResumeThrow* curr) { calls = true; }
+    void visitStackSwitch(StackSwitch* curr) { calls = true; }
+    void visitRefFunc(RefFunc* curr) { taken.push_back(curr->func); }
+  };
+  std::unordered_set<Name> takenNames;
+  auto noteTaken = [&](Expression* expr) {
+    if (expr) {
+      for (auto* ref : FindAll<RefFunc>(expr).list) {
+        takenNames.insert(ref->func);
+      }
+    }
+  };
+  for (auto& segment : module.elementSegments) {
+    for (auto* item : segment->data) {
+      noteTaken(item);
+    }
+  }
+  for (auto& global : module.globals) {
+    noteTaken(global->init);
+  }
+  Index n = defined.size();
+  std::vector<std::vector<Index>> edges(n);
+  std::vector<bool> calls(n, false), selfCall(n, false);
+  for (Index i = 0; i < n; i++) {
+    Scan scan;
+    scan.poll = poll;
+    scan.walk(defined[i]->body);
+    calls[i] = scan.calls;
+    for (auto callee : scan.callees) {
+      auto found = indexOf.find(callee);
+      if (found != indexOf.end()) {
+        edges[i].push_back(found->second);
+        if (found->second == i) {
+          selfCall[i] = true;
+        }
+      }
+    }
+    for (auto name : scan.taken) {
+      takenNames.insert(name);
+    }
+  }
+  std::unordered_set<Name> members;
+  // Tarjan's strongly connected components, iteratively (a module can have
+  // more functions than a recursive walk has stack for).
+  std::vector<Index> order(n, Index(-1)), low(n, 0);
+  std::vector<bool> onStack(n, false);
+  std::vector<Index> stack;
+  Index next = 0;
+  for (Index root = 0; root < n; root++) {
+    if (order[root] != Index(-1)) {
+      continue;
+    }
+    std::vector<std::pair<Index, Index>> work{{root, 0}};
+    order[root] = low[root] = next++;
+    stack.push_back(root);
+    onStack[root] = true;
+    while (!work.empty()) {
+      auto& [v, edge] = work.back();
+      if (edge < edges[v].size()) {
+        Index w = edges[v][edge++];
+        if (order[w] == Index(-1)) {
+          order[w] = low[w] = next++;
+          stack.push_back(w);
+          onStack[w] = true;
+          work.push_back({w, 0});
+        } else if (onStack[w]) {
+          low[v] = std::min(low[v], order[w]);
+        }
+        continue;
+      }
+      if (low[v] == order[v]) {
+        std::vector<Index> component;
+        Index w;
+        do {
+          w = stack.back();
+          stack.pop_back();
+          onStack[w] = false;
+          component.push_back(w);
+        } while (w != v);
+        if (component.size() > 1 || selfCall[v]) {
+          for (auto member : component) {
+            members.insert(defined[member]->name);
+          }
+        }
+      }
+      Index done = v;
+      work.pop_back();
+      if (!work.empty()) {
+        low[work.back().first] = std::min(low[work.back().first], low[done]);
+      }
+    }
+  }
+  for (auto name : takenNames) {
+    members.insert(name);
+  }
+  for (auto& exp : module.exports) {
+    if (exp->kind == ExternalKind::Function && exp->getInternalName()) {
+      members.insert(*exp->getInternalName());
+    }
+  }
+  std::unordered_set<Name> result;
+  for (auto name : members) {
+    auto found = indexOf.find(name);
+    if (found != indexOf.end() && calls[found->second]) {
+      result.insert(name);
+    }
+  }
+  return result;
+}
+
 } // anonymous namespace
 
 // The runtime's legacy JIT middleware adds loop polls after Asyncify. A
@@ -1871,20 +2016,20 @@ addFireboxSignalPolls(Module& module, Index memories, bool memoryIs64) {
   const Name field("__fbx_signal_poll_asyncify");
   Name poll = Names::getValidFunctionName(module, field);
   Name budget = Names::getValidGlobalName(module, "__fbx_asyncify_poll_budget");
-  struct PollLoops : PostWalker<PollLoops> {
+  // The throttle: decrement the budget, and when it is at or below zero reset
+  // it and poll. It goes at the top of every loop body and at the entry of
+  // every function that may lie on a call cycle, so both loops and recursion
+  // poll at least once every `throttle` iterations.
+  struct Throttle {
     Builder builder;
     Name poll;
     Name budget;
-    bool inserted = false;
-
-    PollLoops(Module& module, Name poll, Name budget)
-      : builder(module), poll(poll), budget(budget) {}
-
-    void visitLoop(Loop* loop) {
+    Expression* before(Expression* body) {
       auto* decrement = builder.makeGlobalSet(
-        budget, builder.makeBinary(SubInt32,
-                                   builder.makeGlobalGet(budget, Type::i32),
-                                   builder.makeConst(Literal(1))));
+        budget,
+        builder.makeBinary(SubInt32,
+                           builder.makeGlobalGet(budget, Type::i32),
+                           builder.makeConst(Literal(1))));
       auto* reset =
         builder.makeGlobalSet(budget, builder.makeConst(Literal(throttle)));
       auto* call = builder.makeDrop(builder.makeCall(poll, {}, Type::i32));
@@ -1895,18 +2040,41 @@ addFireboxSignalPolls(Module& module, Index memories, bool memoryIs64) {
                            builder.makeGlobalGet(budget, Type::i32),
                            builder.makeConst(Literal(int32_t(0)))),
         builder.makeBlock({reset, call}));
-      loop->body = builder.makeBlock({decrement, pollIfDue, loop->body});
+      return builder.makeBlock({decrement, pollIfDue, body});
+    }
+  };
+  struct PollLoops : PostWalker<PollLoops> {
+    Throttle& throttle;
+    bool inserted = false;
+
+    PollLoops(Throttle& throttle) : throttle(throttle) {}
+
+    void visitLoop(Loop* loop) {
+      loop->body = throttle.before(loop->body);
       inserted = true;
     }
-  } walker(module, poll, budget);
+  };
+  // The set is taken before any poll exists, so a call to the poll cannot
+  // join it.
+  auto cycle = fireboxCycleFunctions(module, Name());
+  Throttle throttler{Builder(module), poll, budget};
+  PollLoops walker(throttler);
   for (auto& function : module.functions) {
     if (function->body) {
       walker.walkFunction(function.get());
     }
   }
-  if (!walker.inserted) {
-    Fatal() << "asyncify-firebox-signal-polls: the module has no loop, so no "
-               "rewindable poll can be inserted";
+  bool inserted = walker.inserted;
+  for (auto& function : module.functions) {
+    if (function->body && cycle.count(function->name)) {
+      function->body = throttler.before(function->body);
+      inserted = true;
+    }
+  }
+  if (!inserted) {
+    Fatal() << "asyncify-firebox-signal-polls: the module has no loop and no "
+               "function that may lie on a call cycle, so no rewindable poll "
+               "can be inserted";
   }
   {
     Builder builder(module);
@@ -1934,11 +2102,19 @@ namespace {
 // An iteration polls when every path from the loop's header to a branch back to
 // it either calls the poll, or both decrements the budget and passes a test
 // that calls the poll whenever the budget is at or below zero. That second form
-// is the throttle the insertion emits. It polls at least once every `throttle`
-// iterations only if nothing else refills the budget, so the certifier also
-// proves, for the whole module, that the budget is written only by decrements
-// and by a reset to `throttle` that is reached only when the budget is
-// exhausted and never without the poll on the same path.
+// is the throttle the insertion emits. Recursion iterates too, so for every
+// function that may lie on a call cycle (fireboxCycleFunctions, recomputed
+// from the module being certified) every path from its entry to a call must
+// do the same. The throttle polls at least once every `throttle` iterations
+// only if nothing else refills the budget, so the certifier also proves, for
+// the whole module, that the budget is written only by decrements and by a
+// reset to `throttle`. A reset is reached only inside an exhausted arm (the
+// arm of a `budget <= 0` test), every path out of such an arm (by an exception
+// too) resets the budget before its poll, and a loop inside the arm polls in
+// every iteration that resets. The budget is an i32 that a decrement wraps, so
+// each decrement is tested before any other decrement, call, throw, loop
+// iteration or return; the budget then stays within [1 - 2 * throttle,
+// throttle], and never wraps.
 //
 // The analysis is a must-dataflow over the structured control flow, so a poll
 // counts only on the paths that execute it. Anything it cannot place in one of
@@ -1967,12 +2143,18 @@ struct FbxValue {
   }
 };
 
+// The facts of one iteration of an open loop, or (the first entry) of the path
+// from the function's entry.
 struct FbxLoopFacts {
   bool decremented = false;
   bool checked = false;
   bool polled = false;
+  // Some path in this iteration reset the budget under an exhausted arm that
+  // was open before the loop began (may).
+  bool reset = false;
 };
 
+// What every path through an open exhausted arm has done so far (must).
 struct FbxArmFacts {
   bool reset = false;
   bool polled = false;
@@ -1980,6 +2162,8 @@ struct FbxArmFacts {
 
 struct FbxState {
   bool reachable = true;
+  // The budget was decremented and has not been tested since (may).
+  bool pending = false;
   std::unordered_map<Index, FbxValue> locals;
   std::vector<FbxLoopFacts> loops; // one per open certified loop
   std::vector<FbxArmFacts> arms;   // one per open exhausted arm
@@ -2001,13 +2185,15 @@ struct FbxState {
         ++it;
       }
     }
+    pending |= other.pending;
     for (Index i = 0; i < loops.size(); i++) {
       loops[i].decremented &= other.loops[i].decremented;
       loops[i].checked &= other.loops[i].checked;
       loops[i].polled &= other.loops[i].polled;
+      loops[i].reset |= other.loops[i].reset;
     }
     for (Index i = 0; i < arms.size(); i++) {
-      arms[i].reset |= other.arms[i].reset;
+      arms[i].reset &= other.arms[i].reset;
       arms[i].polled &= other.arms[i].polled;
     }
   }
@@ -2043,8 +2229,14 @@ struct FbxPollCertifier {
     std::vector<FbxState> incoming;
   };
   std::vector<Label> labels;
-  // For each open exhausted arm, how many labels were open when it began.
+  // For each open exhausted arm, how many labels and loops were open when it
+  // began.
   std::vector<Index> armLabels;
+  std::vector<Index> armLoops;
+  // The functions that may lie on a call cycle (fireboxCycleFunctions), and
+  // whether the one being certified is one of them.
+  std::unordered_set<Name> cycle;
+  bool entryChecked = false;
   // For each open try body, what holds at every point in it that may throw
   // (the meet of those states), and how many loops and arms were open at the
   // try.
@@ -2057,6 +2249,9 @@ struct FbxPollCertifier {
 
   Index unpolledLoops = 0;
   Name firstUnpolledFunction;
+  Index uncheckedEntries = 0;
+  Name firstUncheckedFunction;
+  bool entryFailed = false;
   Index starvingWrites = 0;
   Name firstStarvingFunction;
   std::string firstStarvingWhat;
@@ -2073,23 +2268,55 @@ struct FbxPollCertifier {
     }
   }
 
+  // The facts at index 0 of `loops` are those of the path from the function's
+  // entry. A function that may lie on a call cycle must, on every path from
+  // its entry to a call, poll or both decrement the budget and test it, so
+  // every turn of a cycle does.
   void certify(Function* func) {
     function = func;
+    entryChecked = cycle.count(func->name);
+    entryFailed = false;
     FbxState st;
+    st.loops.push_back({});
     walk(func->body, st);
     leave(st, -1);
+    exitFunction(st);
+  }
+
+  // A call (other than the poll) at this point.
+  void callSite(const FbxState& st) {
+    if (!st.reachable || !entryChecked || entryFailed) {
+      return;
+    }
+    auto& entry = st.loops[0];
+    if (!entry.polled && !(entry.decremented && entry.checked)) {
+      entryFailed = true;
+      if (!uncheckedEntries++) {
+        firstUncheckedFunction = function->name;
+      }
+    }
+  }
+
+  // Returning with a decrement not yet tested would let the caller decrement
+  // again; the budget would then fall with no bound.
+  void exitFunction(const FbxState& st) {
+    if (st.reachable && st.pending) {
+      starve("a budget decrement the function can return before its test");
+    }
   }
 
   // A branch to the label at `depth` leaves every arm that began with more
   // than `depth` labels open; leaving the function (depth -1) leaves them all.
+  // Every path that leaves an exhausted arm has reset the budget and polled.
   void leave(const FbxState& st, int64_t depth) {
     if (!st.reachable) {
       return;
     }
     for (Index i = 0; i < armLabels.size(); i++) {
-      if (int64_t(armLabels[i]) > depth && st.arms[i].reset &&
-          !st.arms[i].polled) {
-        starve("a budget reset on a path that does not poll");
+      if (int64_t(armLabels[i]) > depth &&
+          !(st.arms[i].reset && st.arms[i].polled)) {
+        starve("a path that leaves an exhausted arm without resetting the "
+               "budget and polling");
       }
     }
   }
@@ -2113,6 +2340,16 @@ struct FbxPollCertifier {
             firstUnpolledFunction = function->name;
           }
         }
+        // A reset in an iteration of a loop nested in its exhausted arm would
+        // refill the budget every iteration.
+        if (facts.reset && !facts.polled) {
+          starve("a budget reset that an iteration of a loop inside its "
+                 "exhausted arm repeats without polling");
+        }
+        if (st.pending) {
+          starve("a budget decrement that a loop iteration repeats before its "
+                 "test");
+        }
       } else {
         label.incoming.push_back(st);
         label.incoming.back().loops.resize(label.loop);
@@ -2127,21 +2364,28 @@ struct FbxPollCertifier {
   // throw at this point may raise an exception. It can leave every open arm,
   // and it reaches the handler of every open try; a handler starts from the
   // meet of these states.
+  // A call that runs between a decrement and its test could decrement again
+  // (or return to code that does), and an exception could leave the test
+  // behind, so neither may happen there.
   void mayThrow(const FbxState& st) {
     if (!st.reachable) {
       return;
     }
     for (auto& arm : st.arms) {
-      if (arm.reset && !arm.polled) {
-        starve("a budget reset on a path an exception can leave without "
-               "polling");
+      if (!(arm.reset && arm.polled)) {
+        starve("a path an exception can take out of an exhausted arm before "
+               "it resets the budget and polls");
       }
+    }
+    if (st.pending) {
+      starve("a call or throw between a budget decrement and its test");
     }
     for (auto& sink : throwSinks) {
       FbxState thrown = st;
       thrown.loops.resize(sink.loops);
       thrown.arms.resize(sink.arms);
       thrown.forgetBudget();
+      thrown.pending = false;
       sink.thrown.meet(thrown);
     }
   }
@@ -2181,6 +2425,20 @@ struct FbxPollCertifier {
     }
     if (value.kind == FbxValue::Budget && value.c >= 0 && value.c <= throttle) {
       if (value.c > 0) {
+        // One decrement, then its test, before anything else may decrement:
+        // with resets only to `throttle`, the budget stays within
+        // [1 - 2 * throttle, throttle], so it never wraps and the offsets the
+        // comparisons below add to it are exact.
+        if (st.pending) {
+          starve("a second budget decrement before the test of the first");
+        }
+        for (auto& arm : st.arms) {
+          if (!arm.reset) {
+            starve("a budget decrement in an exhausted arm before its reset");
+            break;
+          }
+        }
+        st.pending = true;
         for (auto& facts : st.loops) {
           facts.decremented = true;
         }
@@ -2201,10 +2459,15 @@ struct FbxPollCertifier {
       if (st.arms.empty()) {
         starve("a budget reset that is not reached only when the budget is "
                "exhausted");
+      } else {
+        // The innermost arm licenses the reset; a loop that began inside it
+        // must poll in every iteration that resets.
+        st.arms.back().reset = true;
+        for (Index i = armLoops.back(); i < st.loops.size(); i++) {
+          st.loops[i].reset = true;
+        }
       }
-      for (auto& arm : st.arms) {
-        arm.reset = true;
-      }
+      st.pending = false;
       st.forgetBudget();
       return;
     }
@@ -2432,18 +2695,23 @@ struct FbxPollCertifier {
         if (exhaustedTrue || exhaustedFalse) {
           auto* arm = exhaustedTrue ? iff->ifTrue : iff->ifFalse;
           auto* other = exhaustedTrue ? iff->ifFalse : iff->ifTrue;
+          // The test ends any pending decrement on both paths.
+          st.pending = false;
           FbxState exhausted = st;
           exhausted.arms.push_back({});
           armLabels.push_back(labels.size());
+          armLoops.push_back(exhausted.loops.size());
           if (arm) {
             walk(arm, exhausted);
           }
           bool armPolled = exhausted.arms.back().polled;
-          if (exhausted.reachable && exhausted.arms.back().reset &&
-              !armPolled) {
-            starve("a budget reset on a path that does not poll");
+          if (exhausted.reachable &&
+              !(exhausted.arms.back().reset && armPolled)) {
+            starve("a path that leaves an exhausted arm without resetting the "
+                   "budget and polling");
           }
           armLabels.pop_back();
+          armLoops.pop_back();
           exhausted.arms.pop_back();
           if (exhausted.reachable && armPolled) {
             for (auto& facts : exhausted.loops) {
@@ -2485,6 +2753,7 @@ struct FbxPollCertifier {
         if (!header.reachable) {
           header.locals.clear();
           header.reachable = true;
+          header.pending = false;
         }
         for (auto* set : FindAll<LocalSet>(loop->body).list) {
           header.locals.erase(set->index);
@@ -2546,6 +2815,9 @@ struct FbxPollCertifier {
         if (!curr->is<Unreachable>() && !curr->is<Return>()) {
           mayThrow(st);
         }
+        if (curr->is<Return>()) {
+          exitFunction(st);
+        }
         leave(st, -1);
         st.reachable = false;
         return {};
@@ -2553,8 +2825,14 @@ struct FbxPollCertifier {
         auto* call = curr->cast<Call>();
         walkChildren(curr, st);
         if (call->target == poll) {
+          // The reset comes first, so the budget is full while the poll runs
+          // (its handlers may call back into the module).
+          if (st.reachable && !st.arms.empty() && !st.arms.back().reset) {
+            starve("a poll in an exhausted arm before the budget reset");
+          }
           creditPoll(st);
         } else {
+          callSite(st);
           mayThrow(st);
         }
         st.forgetBudget();
@@ -2639,7 +2917,9 @@ struct FbxPollCertifier {
         walkChildren(curr, st);
         BranchUtils::operateOnScopeNameUses(
           curr, [&](Name& name) { branchTo(name, st); });
-        if (ShallowEffectAnalyzer(passOptions, module, curr).calls) {
+        if (curr->is<CallIndirect>() || curr->is<CallRef>() ||
+            ShallowEffectAnalyzer(passOptions, module, curr).calls) {
+          callSite(st);
           mayThrow(st);
           st.forgetBudget();
         }
@@ -2655,7 +2935,138 @@ struct FbxPollCertifier {
 
 } // anonymous namespace
 
-void certifyFireboxSignalPolls(Module& module) {
+namespace {
+
+// Firebox: certify `module` against the poll, budget and state globals named
+// here. `where` says which form of the output is being read.
+void certifyFireboxModule(Module& module,
+                          Name poll,
+                          Name budgetName,
+                          Name stateName,
+                          int32_t throttle,
+                          const char* where) {
+  Name expected = fireboxPollNamespace(module.memories.empty() ? 0 : 1,
+                                       !module.memories.empty() &&
+                                         module.memories[0]->is64());
+  bool inserted = false;
+  for (const auto& function : module.functions) {
+    if (function->imported() &&
+        function->base == "__fbx_signal_poll_asyncify") {
+      if (function->name != poll || function->module != expected ||
+          function->getSig() != Signature(Type::none, Type::i32)) {
+        Fatal() << "asyncify-firebox-signal-polls: the " << where << " imports "
+                << function->module
+                << ".__fbx_signal_poll_asyncify, which is not the " << expected
+                << ".__fbx_signal_poll_asyncify () -> i32 the insertion "
+                   "created";
+      }
+      inserted = true;
+    }
+  }
+  if (!inserted) {
+    Fatal() << "asyncify-firebox-signal-polls: the " << where
+            << " contains no rewindable poll; the passes after the insertion "
+               "removed every polled loop and function";
+  }
+  auto exported = [&](ExternalKind kind, Name name) {
+    for (const auto& exp : module.exports) {
+      if (exp->kind == kind && exp->getInternalName() &&
+          *exp->getInternalName() == name) {
+        return true;
+      }
+    }
+    return false;
+  };
+  auto* budget = module.getGlobalOrNull(budgetName);
+  auto* init =
+    budget && budget->init ? budget->init->dynCast<Const>() : nullptr;
+  if (!budget || budget->imported() || !budget->mutable_ ||
+      budget->type != Type::i32 || exported(ExternalKind::Global, budgetName) ||
+      !init || init->value.geti32() != throttle) {
+    Fatal() << "asyncify-firebox-signal-polls: the " << where
+            << " does not keep the poll budget the insertion created as a "
+               "private mutable i32 starting at "
+            << throttle;
+  }
+  // The certificate reads Asyncify's state as zero during normal execution,
+  // so nothing outside the module may write it.
+  auto* state = module.getGlobalOrNull(stateName);
+  if (!state || state->imported() || state->type != Type::i32 ||
+      exported(ExternalKind::Global, stateName)) {
+    Fatal() << "asyncify-firebox-signal-polls: the " << where
+            << " has no private Asyncify state global";
+  }
+  if (auto tail = firstFireboxTailCall(module)) {
+    Fatal() << "asyncify-firebox-signal-polls: function " << tail << " in the "
+            << where
+            << " makes a tail call, which can iterate without a loop, so no "
+               "loop poll bounds it";
+  }
+  FbxPollCertifier certifier(module, poll, budgetName, stateName, throttle);
+  // The set is recomputed from this module, not taken from the insertion.
+  certifier.cycle = fireboxCycleFunctions(module, poll);
+  for (auto& function : module.functions) {
+    if (function->body) {
+      certifier.certify(function.get());
+    }
+  }
+  if (certifier.starvingWrites) {
+    Fatal() << "asyncify-firebox-signal-polls: the " << where << " has "
+            << certifier.starvingWrites
+            << " write(s) of the poll budget that could starve the poll (the "
+               "first in function "
+            << certifier.firstStarvingFunction << ": "
+            << certifier.firstStarvingWhat << ")";
+  }
+  if (certifier.unpolledLoops) {
+    Fatal() << "asyncify-firebox-signal-polls: the " << where << " has "
+            << certifier.unpolledLoops
+            << " loop(s) that can iterate without a rewindable poll (the "
+               "first in function "
+            << certifier.firstUnpolledFunction << ")";
+  }
+  if (certifier.uncheckedEntries) {
+    Fatal() << "asyncify-firebox-signal-polls: the " << where << " has "
+            << certifier.uncheckedEntries
+            << " function(s) that may lie on a call cycle and reach a call "
+               "without polling or testing the budget (the first is "
+            << certifier.firstUncheckedFunction << ")";
+  }
+}
+
+// The binary index of each function and global: imports first, then the
+// defined ones, each in module order (as WasmBinaryWriter numbers them, and as
+// WasmBinaryReader creates them).
+template<typename T>
+std::vector<T*> fireboxBinaryOrder(std::vector<std::unique_ptr<T>>& items) {
+  std::vector<T*> order;
+  for (auto& item : items) {
+    if (item->imported()) {
+      order.push_back(item.get());
+    }
+  }
+  for (auto& item : items) {
+    if (!item->imported()) {
+      order.push_back(item.get());
+    }
+  }
+  return order;
+}
+
+template<typename T>
+Index fireboxBinaryIndex(std::vector<std::unique_ptr<T>>& items, Name name) {
+  auto order = fireboxBinaryOrder(items);
+  for (Index i = 0; i < order.size(); i++) {
+    if (order[i]->name == name) {
+      return i;
+    }
+  }
+  Fatal() << "asyncify-firebox-signal-polls: " << name << " has no index";
+}
+
+} // anonymous namespace
+
+FireboxPollCertificate certifyFireboxSignalPolls(Module& module) {
   FireboxPollProvenance provenance;
   {
     std::lock_guard<std::mutex> lock(fireboxProvenanceMutex);
@@ -2667,82 +3078,39 @@ void certifyFireboxSignalPolls(Module& module) {
     provenance = found->second;
     fireboxProvenance.erase(found);
   }
-  Name expected = fireboxPollNamespace(module.memories.empty() ? 0 : 1,
-                                       !module.memories.empty() &&
-                                         module.memories[0]->is64());
-  bool inserted = false;
-  for (const auto& function : module.functions) {
-    if (function->imported() &&
-        function->base == "__fbx_signal_poll_asyncify") {
-      if (function->name != provenance.poll || function->module != expected ||
-          function->getSig() != Signature(Type::none, Type::i32)) {
-        Fatal() << "asyncify-firebox-signal-polls: the output imports "
-                << function->module << ".__fbx_signal_poll_asyncify, which "
-                << "is not the " << expected
-                << ".__fbx_signal_poll_asyncify () -> i32 the insertion "
-                   "created";
-      }
-      inserted = true;
-    }
+  certifyFireboxModule(module,
+                       provenance.poll,
+                       provenance.budget,
+                       ASYNCIFY_STATE,
+                       provenance.throttle,
+                       "output");
+  return {fireboxBinaryIndex(module.functions, provenance.poll),
+          fireboxBinaryIndex(module.globals, provenance.budget),
+          fireboxBinaryIndex(module.globals, ASYNCIFY_STATE),
+          provenance.throttle};
+}
+
+void certifyFireboxSignalPollBytes(const std::vector<char>& bytes,
+                                   FeatureSet features,
+                                   const FireboxPollCertificate& certificate) {
+  Module written;
+  written.features = features;
+  WasmBinaryReader reader(written, features, bytes);
+  reader.read();
+  auto functions = fireboxBinaryOrder(written.functions);
+  auto globals = fireboxBinaryOrder(written.globals);
+  if (certificate.poll >= functions.size() ||
+      certificate.budget >= globals.size() ||
+      certificate.state >= globals.size()) {
+    Fatal() << "asyncify-firebox-signal-polls: the written bytes do not have "
+               "the poll, budget and state the module had";
   }
-  if (!inserted) {
-    Fatal() << "asyncify-firebox-signal-polls: the output contains no "
-               "rewindable poll; the passes after the insertion removed every "
-               "polled loop";
-  }
-  auto* budget = module.getGlobalOrNull(provenance.budget);
-  bool budgetExported = false;
-  for (const auto& exp : module.exports) {
-    if (exp->kind == ExternalKind::Global && exp->getInternalName() &&
-        *exp->getInternalName() == provenance.budget) {
-      budgetExported = true;
-    }
-  }
-  auto* init =
-    budget && budget->init ? budget->init->dynCast<Const>() : nullptr;
-  if (!budget || budget->imported() || !budget->mutable_ ||
-      budget->type != Type::i32 || budgetExported || !init ||
-      init->value.geti32() != provenance.throttle) {
-    Fatal() << "asyncify-firebox-signal-polls: the output does not keep the "
-               "poll budget the insertion created as a private mutable i32 "
-               "starting at "
-            << provenance.throttle;
-  }
-  auto* state = module.getGlobalOrNull(ASYNCIFY_STATE);
-  if (!state || state->imported() || state->type != Type::i32) {
-    Fatal() << "asyncify-firebox-signal-polls: the output has no Asyncify "
-               "state global";
-  }
-  if (auto tail = firstFireboxTailCall(module)) {
-    Fatal() << "asyncify-firebox-signal-polls: function " << tail
-            << " in the output makes a tail call, which can iterate without "
-               "a loop, so no loop poll bounds it";
-  }
-  FbxPollCertifier certifier(module,
-                             provenance.poll,
-                             provenance.budget,
-                             state->name,
-                             provenance.throttle);
-  for (auto& function : module.functions) {
-    if (function->body) {
-      certifier.certify(function.get());
-    }
-  }
-  if (certifier.starvingWrites) {
-    Fatal() << "asyncify-firebox-signal-polls: the output has "
-            << certifier.starvingWrites
-            << " write(s) of the poll budget that could starve the poll (the "
-               "first in function "
-            << certifier.firstStarvingFunction << ": "
-            << certifier.firstStarvingWhat << ")";
-  }
-  if (certifier.unpolledLoops) {
-    Fatal() << "asyncify-firebox-signal-polls: the output has "
-            << certifier.unpolledLoops
-            << " loop(s) that can iterate without a rewindable poll (the "
-               "first in function "
-            << certifier.firstUnpolledFunction << ")";
-  }
+  certifyFireboxModule(written,
+                       functions[certificate.poll]->name,
+                       globals[certificate.budget]->name,
+                       globals[certificate.state]->name,
+                       certificate.throttle,
+                       "written output");
 }
 
 static std::string getFullImportName(Name module, Name base) {
@@ -2890,6 +3258,13 @@ struct Asyncify : public Pass {
       if (!allImportsCanChangeState || !canIndirectChangeState ||
           !removeList.empty() || !onlyList.empty()) {
         Fatal() << "asyncify-firebox-signal-polls requires whole-module Asyncify";
+      }
+      // The certificate reads Asyncify's state as zero during normal
+      // execution; an exported state global could be written from outside.
+      if (exportGlobals) {
+        Fatal() << "asyncify-firebox-signal-polls: asyncify-export-globals "
+                   "would export Asyncify's state, which the poll certificate "
+                   "assumes nothing outside the module writes";
       }
       addFireboxSignalPolls(*module, fireboxMemories, fireboxMemoryIs64);
     }
