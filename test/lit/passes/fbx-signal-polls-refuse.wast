@@ -44,6 +44,19 @@
 ;; RUN: not wasm-opt %t.pre.wat --asyncify --pass-arg=asyncify-firebox-signal-polls -O2 -o %t.pre.out 2>&1 | filecheck %s --check-prefix=PREEXIST
 ;; RUN: not test -e %t.pre.out
 
+;; A tail call iterates with no loop, so no loop poll bounds it: every form is
+;; refused. So is a module that imports Asyncify's own controls, which could
+;; change its state during normal execution.
+;; RUN: echo '(module (import "wasix_32v1" "__fbx_signal_poll" (func (result i32))) (memory 1) (func $spin (return_call $spin)) (func (param i32) (loop $l (br_if $l (local.get 0)))))' > %t.tc.wat
+;; RUN: not wasm-opt %t.tc.wat -all --asyncify --pass-arg=asyncify-firebox-signal-polls -o %t.tc.out 2>&1 | filecheck %s --check-prefix=TAIL
+;; RUN: echo '(module (import "wasix_32v1" "__fbx_signal_poll" (func (result i32))) (memory 1) (type $t (func)) (table 1 funcref) (func $spin (return_call_indirect (type $t) (i32.const 0))) (func (param i32) (loop $l (br_if $l (local.get 0)))))' > %t.tci.wat
+;; RUN: not wasm-opt %t.tci.wat -all --asyncify --pass-arg=asyncify-firebox-signal-polls -o %t.tci.out 2>&1 | filecheck %s --check-prefix=TAIL
+;; RUN: echo '(module (import "wasix_32v1" "__fbx_signal_poll" (func (result i32))) (memory 1) (type $t (func)) (elem declare func $spin) (func $spin (type $t) (return_call_ref $t (ref.func $spin))) (func (param i32) (loop $l (br_if $l (local.get 0)))))' > %t.tcr.wat
+;; RUN: not wasm-opt %t.tcr.wat -all --asyncify --pass-arg=asyncify-firebox-signal-polls -O2 -o %t.tcr.out 2>&1 | filecheck %s --check-prefix=TAIL
+;; RUN: not test -e %t.tcr.out
+;; RUN: echo '(module (import "wasix_32v1" "__fbx_signal_poll" (func (result i32))) (import "asyncify" "start_unwind" (func (param i32))) (memory 1) (func (param i32) (loop $l (br_if $l (local.get 0)))))' > %t.asy.wat
+;; RUN: not wasm-opt %t.asy.wat --asyncify --pass-arg=asyncify-firebox-signal-polls -o %t.asy.out 2>&1 | filecheck %s --check-prefix=ASYIMP
+
 ;; The positive control: the WASIX import of the module's width and a loop.
 ;; RUN: echo '(module (import "wasix_64v1" "__fbx_signal_poll" (func (result i32))) (memory i64 1) (func (param i32) (loop $l (br_if $l (local.get 0)))))' > %t.ok64.wat
 ;; RUN: wasm-opt %t.ok64.wat --enable-memory64 --asyncify --pass-arg=asyncify-firebox-signal-polls -S -o - | filecheck %s --check-prefix=OK64
@@ -59,6 +72,8 @@
 ;; TWOMEM: the module has 2 memories
 ;; DEAD: the output contains no rewindable poll; the passes after the insertion removed every polled loop
 ;; PREEXIST: the module already imports wasix_32v1.__fbx_signal_poll_asyncify, so the polls this pass inserts could not be told apart from it
+;; TAIL: makes a tail call, which can iterate without a loop, so no loop poll bounds it
+;; ASYIMP: the module imports asyncify.start_unwind, so it could change Asyncify's state
 ;; OK32: (import "wasix_32v1" "__fbx_signal_poll_asyncify"
 
 (module

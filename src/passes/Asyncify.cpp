@@ -1747,6 +1747,37 @@ std::unordered_map<const Module*, FireboxPollProvenance> fireboxProvenance;
 
 } // anonymous namespace
 
+namespace {
+
+// Firebox: the first function with a tail call (`return_call`,
+// `return_call_indirect`, `return_call_ref`), or no name. A tail call to
+// itself iterates with no loop, so no loop poll can bound it.
+Name firstFireboxTailCall(Module& module) {
+  for (auto& function : module.functions) {
+    if (!function->body) {
+      continue;
+    }
+    for (auto* call : FindAll<Call>(function->body).list) {
+      if (call->isReturn) {
+        return function->name;
+      }
+    }
+    for (auto* call : FindAll<CallIndirect>(function->body).list) {
+      if (call->isReturn) {
+        return function->name;
+      }
+    }
+    for (auto* call : FindAll<CallRef>(function->body).list) {
+      if (call->isReturn) {
+        return function->name;
+      }
+    }
+  }
+  return Name();
+}
+
+} // anonymous namespace
+
 // The runtime's legacy JIT middleware adds loop polls after Asyncify. A
 // handler called by one of those polls can fork, but there is no rewind site
 // for the loop the signal interrupted. Emit the poll here so the ordinary
@@ -1777,6 +1808,19 @@ addFireboxSignalPolls(Module& module, Index memories, bool memoryIs64) {
               << function->module << ".__fbx_signal_poll_asyncify, so the "
               << "polls this pass inserts could not be told apart from it";
     }
+    // The certificate reads Asyncify's normal execution, where its state is
+    // zero; a program that drives Asyncify itself could change that state.
+    if (function->imported() && function->module == ASYNCIFY) {
+      Fatal() << "asyncify-firebox-signal-polls: the module imports "
+              << "asyncify." << function->base
+              << ", so it could change Asyncify's state during normal "
+                 "execution, which the poll certificate assumes it does not";
+    }
+  }
+  if (auto tail = firstFireboxTailCall(module)) {
+    Fatal() << "asyncify-firebox-signal-polls: function " << tail
+            << " makes a tail call, which can iterate without a loop, so no "
+               "loop poll bounds it";
   }
   for (const auto& function : module.functions) {
     if (function->imported() && function->base == "__fbx_signal_poll" &&
@@ -2001,6 +2045,14 @@ struct FbxPollCertifier {
   std::vector<Label> labels;
   // For each open exhausted arm, how many labels were open when it began.
   std::vector<Index> armLabels;
+  // For each open try body, the states at which something in it may throw,
+  // and how many loops and arms were open at the try.
+  struct ThrowSink {
+    Index loops;
+    Index arms;
+    std::vector<FbxState> states;
+  };
+  std::vector<ThrowSink> throwSinks;
 
   Index unpolledLoops = 0;
   Name firstUnpolledFunction;
@@ -2068,6 +2120,46 @@ struct FbxPollCertifier {
       return;
     }
     leave(st, -1);
+  }
+
+  // A call (other than the poll, a host import that does not throw) or a
+  // throw at this point may raise an exception. It can leave every open arm,
+  // and it reaches the handler of every open try; a handler starts from the
+  // meet of these states.
+  void mayThrow(const FbxState& st) {
+    if (!st.reachable) {
+      return;
+    }
+    for (auto& arm : st.arms) {
+      if (arm.reset && !arm.polled) {
+        starve("a budget reset on a path an exception can leave without "
+               "polling");
+      }
+    }
+    for (auto& sink : throwSinks) {
+      sink.states.push_back(st);
+      auto& thrown = sink.states.back();
+      thrown.loops.resize(sink.loops);
+      thrown.arms.resize(sink.arms);
+      thrown.forgetBudget();
+    }
+  }
+
+  void openTry(const FbxState& st) {
+    throwSinks.push_back({Index(st.loops.size()), Index(st.arms.size()), {}});
+  }
+
+  // The state on entry to the try's handlers: what holds at every point that
+  // may throw. With no such point a handler is unreachable.
+  FbxState closeTry(const FbxState& at) {
+    auto sink = std::move(throwSinks.back());
+    throwSinks.pop_back();
+    FbxState caught = at;
+    caught.reachable = false;
+    for (auto& thrown : sink.states) {
+      caught.meet(thrown);
+    }
+    return caught;
   }
 
   void creditPoll(FbxState& st) {
@@ -2288,15 +2380,6 @@ struct FbxPollCertifier {
     }
   }
 
-  // Sets `st` to the state on entry to a block that a thrown exception
-  // reaches from anywhere in `body`.
-  void enterOnThrow(FbxState& st, Expression* body) {
-    for (auto* set : FindAll<LocalSet>(body).list) {
-      st.locals.erase(set->index);
-    }
-    st.forgetBudget();
-  }
-
   FbxValue walkChildren(Expression* curr, FbxState& st) {
     FbxValue last;
     for (auto* child : ChildIterator(curr)) {
@@ -2462,6 +2545,9 @@ struct FbxPollCertifier {
       case Expression::ThrowRefId:
       case Expression::RethrowId:
         walkChildren(curr, st);
+        if (!curr->is<Unreachable>() && !curr->is<Return>()) {
+          mayThrow(st);
+        }
         leave(st, -1);
         st.reachable = false;
         return {};
@@ -2470,6 +2556,8 @@ struct FbxPollCertifier {
         walkChildren(curr, st);
         if (call->target == poll) {
           creditPoll(st);
+        } else {
+          mayThrow(st);
         }
         st.forgetBudget();
         if (call->isReturn) {
@@ -2529,9 +2617,9 @@ struct FbxPollCertifier {
       }
       case Expression::TryId: {
         auto* tryy = curr->cast<Try>();
-        FbxState thrown = st;
-        enterOnThrow(thrown, tryy->body);
+        openTry(st);
         walk(tryy->body, st);
+        FbxState thrown = closeTry(st);
         for (auto* catchBody : tryy->catchBodies) {
           FbxState caught = thrown;
           walk(catchBody, caught);
@@ -2541,18 +2629,23 @@ struct FbxPollCertifier {
       }
       case Expression::TryTableId: {
         auto* tryy = curr->cast<TryTable>();
-        FbxState thrown = st;
-        enterOnThrow(thrown, tryy->body);
-        for (auto dest : tryy->catchDests) {
-          branchTo(dest, thrown);
+        openTry(st);
+        auto value = walk(tryy->body, st);
+        auto sink = std::move(throwSinks.back());
+        throwSinks.pop_back();
+        for (auto& thrown : sink.states) {
+          for (auto dest : tryy->catchDests) {
+            branchTo(dest, thrown);
+          }
         }
-        return walk(tryy->body, st);
+        return value;
       }
       default: {
         walkChildren(curr, st);
         BranchUtils::operateOnScopeNameUses(
           curr, [&](Name& name) { branchTo(name, st); });
         if (ShallowEffectAnalyzer(passOptions, module, curr).calls) {
+          mayThrow(st);
           st.forgetBudget();
         }
         if (curr->type == Type::unreachable) {
@@ -2624,6 +2717,11 @@ void certifyFireboxSignalPolls(Module& module) {
   if (!state || state->imported() || state->type != Type::i32) {
     Fatal() << "asyncify-firebox-signal-polls: the output has no Asyncify "
                "state global";
+  }
+  if (auto tail = firstFireboxTailCall(module)) {
+    Fatal() << "asyncify-firebox-signal-polls: function " << tail
+            << " in the output makes a tail call, which can iterate without "
+               "a loop, so no loop poll bounds it";
   }
   FbxPollCertifier certifier(module,
                              provenance.poll,
