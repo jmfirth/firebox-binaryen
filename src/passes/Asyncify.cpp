@@ -360,6 +360,10 @@
 #include "wasm-builder.h"
 #include "wasm.h"
 
+#include <mutex>
+#include <unordered_map>
+#include <unordered_set>
+
 namespace wasm {
 
 namespace {
@@ -1727,6 +1731,22 @@ private:
 
 } // anonymous namespace
 
+namespace {
+
+// Firebox: what the insertion created in a module: the rewindable poll import,
+// the budget global that throttles it, and the budget's reset value. The
+// certifier checks these, never an import or global the input already had.
+struct FireboxPollProvenance {
+  Name poll;
+  Name budget;
+  int32_t throttle;
+};
+
+std::mutex fireboxProvenanceMutex;
+std::unordered_map<const Module*, FireboxPollProvenance> fireboxProvenance;
+
+} // anonymous namespace
+
 // The runtime's legacy JIT middleware adds loop polls after Asyncify. A
 // handler called by one of those polls can fork, but there is no rewind site
 // for the loop the signal interrupted. Emit the poll here so the ordinary
@@ -1750,6 +1770,14 @@ addFireboxSignalPolls(Module& module, Index memories, bool memoryIs64) {
   constexpr int throttle = 1024;
   Name expected = fireboxPollNamespace(memories, memoryIs64);
   Name importModule;
+  for (const auto& function : module.functions) {
+    if (function->imported() &&
+        function->base == "__fbx_signal_poll_asyncify") {
+      Fatal() << "asyncify-firebox-signal-polls: the module already imports "
+              << function->module << ".__fbx_signal_poll_asyncify, so the "
+              << "polls this pass inserts could not be told apart from it";
+    }
+  }
   for (const auto& function : module.functions) {
     if (function->imported() && function->base == "__fbx_signal_poll" &&
         (function->module == "wasix_32v1" ||
@@ -1816,8 +1844,12 @@ addFireboxSignalPolls(Module& module, Index memories, bool memoryIs64) {
       auto* reset =
         builder.makeGlobalSet(budget, builder.makeConst(Literal(throttle)));
       auto* call = builder.makeDrop(builder.makeCall(poll, {}, Type::i32));
+      // A budget at or below zero polls, so a decrement the certifier cannot
+      // pair with this test only brings the next poll forward.
       auto* pollIfDue = builder.makeIf(
-        builder.makeUnary(EqZInt32, builder.makeGlobalGet(budget, Type::i32)),
+        builder.makeBinary(LeSInt32,
+                           builder.makeGlobalGet(budget, Type::i32),
+                           builder.makeConst(Literal(int32_t(0)))),
         builder.makeBlock({reset, call}));
       loop->body = builder.makeBlock({decrement, pollIfDue, loop->body});
       inserted = true;
@@ -1842,106 +1874,781 @@ addFireboxSignalPolls(Module& module, Index memories, bool memoryIs64) {
     module.addGlobal(builder.makeGlobal(
       budget, Type::i32, builder.makeConst(Literal(throttle)), Builder::Mutable));
   }
+  std::lock_guard<std::mutex> lock(fireboxProvenanceMutex);
+  fireboxProvenance[&module] = {poll, budget, throttle};
 }
 
 namespace {
 
-// Firebox: one pass over a function's loops, recording for each loop whether
-// a branch targets it (whether it can iterate) and whether its own body, not
-// counting nested loops, calls the rewindable poll.
-struct FireboxLoopPollScan
-  : public PostWalker<FireboxLoopPollScan,
-                      UnifiedExpressionVisitor<FireboxLoopPollScan>> {
+// Firebox: the certifier proves, for every loop a branch can re-enter, that
+// each iteration polls. It reads the output as Asyncify's normal execution:
+// the state global is zero, so Asyncify's own guards fold away, and code that
+// runs only while unwinding or rewinding is not an iteration (an unwind leaves
+// the function at the call that started it, and a rewind passes a loop once on
+// its way to the call it resumes).
+//
+// An iteration polls when every path from the loop's header to a branch back to
+// it either calls the poll, or both decrements the budget and passes a test
+// that calls the poll whenever the budget is at or below zero. That second form
+// is the throttle the insertion emits. It polls at least once every `throttle`
+// iterations only if nothing else refills the budget, so the certifier also
+// proves, for the whole module, that the budget is written only by decrements
+// and by a reset to `throttle` that is reached only when the budget is
+// exhausted and never without the poll on the same path.
+//
+// The analysis is a must-dataflow over the structured control flow, so a poll
+// counts only on the paths that execute it. Anything it cannot place in one of
+// these forms is refused.
+struct FbxValue {
+  enum Kind : uint8_t {
+    Unknown,
+    Const,     // exactly the i32 `c`
+    Truthy,    // some nonzero value
+    Budget,    // the budget's current value minus `c`
+    Exhausted, // 1 if the budget's current value is <= 0, else 0
+    Positive,  // 1 if the budget's current value is > 0, else 0
+    Covers,    // nonzero whenever the budget's current value is <= 0
+  } kind = Unknown;
+  int64_t c = 0;
+
+  bool operator==(const FbxValue& other) const {
+    return kind == other.kind && c == other.c;
+  }
+  static FbxValue constant(int64_t value) {
+    return {Const, int64_t(int32_t(uint32_t(value)))};
+  }
+  bool budgetRelative() const {
+    return kind == Budget || kind == Exhausted || kind == Positive ||
+           kind == Covers;
+  }
+};
+
+struct FbxLoopFacts {
+  bool decremented = false;
+  bool checked = false;
+  bool polled = false;
+};
+
+struct FbxArmFacts {
+  bool reset = false;
+  bool polled = false;
+};
+
+struct FbxState {
+  bool reachable = true;
+  std::unordered_map<Index, FbxValue> locals;
+  std::vector<FbxLoopFacts> loops; // one per open certified loop
+  std::vector<FbxArmFacts> arms;   // one per open exhausted arm
+
+  // The facts that hold on both of two paths that join.
+  void meet(const FbxState& other) {
+    if (!other.reachable) {
+      return;
+    }
+    if (!reachable) {
+      *this = other;
+      return;
+    }
+    for (auto it = locals.begin(); it != locals.end();) {
+      auto found = other.locals.find(it->first);
+      if (found == other.locals.end() || !(found->second == it->second)) {
+        it = locals.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    for (Index i = 0; i < loops.size(); i++) {
+      loops[i].decremented &= other.loops[i].decremented;
+      loops[i].checked &= other.loops[i].checked;
+      loops[i].polled &= other.loops[i].polled;
+    }
+    for (Index i = 0; i < arms.size(); i++) {
+      arms[i].reset |= other.arms[i].reset;
+      arms[i].polled &= other.arms[i].polled;
+    }
+  }
+
+  void forgetBudget() {
+    for (auto it = locals.begin(); it != locals.end();) {
+      if (it->second.budgetRelative()) {
+        it = locals.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+};
+
+struct FbxPollCertifier {
+  Module& module;
   Name poll;
-  struct Open {
+  Name budget;
+  Name state;
+  int32_t throttle;
+  PassOptions passOptions;
+
+  Function* function = nullptr;
+  struct Label {
     Name name;
-    bool iterates = false;
-    bool polled = false;
+    bool isLoop;
+    // For a loop, its facts' index; for a block, how many loops and arms
+    // are open where it ends.
+    Index loop;
+    Index arms;
+    bool failed;
+    std::vector<FbxState> incoming;
   };
-  std::vector<Open> open;
-  Index unpolled = 0;
+  std::vector<Label> labels;
+  // For each open exhausted arm, how many labels were open when it began.
+  std::vector<Index> armLabels;
+
+  Index unpolledLoops = 0;
   Name firstUnpolledFunction;
+  Index starvingWrites = 0;
+  Name firstStarvingFunction;
+  std::string firstStarvingWhat;
 
-  static void doPreLoop(FireboxLoopPollScan* self, Expression** currp) {
-    self->open.push_back({(*currp)->cast<Loop>()->name});
+  FbxPollCertifier(
+    Module& module, Name poll, Name budget, Name state, int32_t throttle)
+    : module(module), poll(poll), budget(budget), state(state),
+      throttle(throttle) {}
+
+  void starve(const char* what) {
+    if (!starvingWrites++) {
+      firstStarvingFunction = function->name;
+      firstStarvingWhat = what;
+    }
   }
 
-  static void doPostLoop(FireboxLoopPollScan* self, Expression** currp) {
-    auto loop = self->open.back();
-    self->open.pop_back();
-    if (loop.iterates && !loop.polled) {
-      if (!self->unpolled++) {
-        self->firstUnpolledFunction = self->getFunction()->name;
+  void certify(Function* func) {
+    function = func;
+    FbxState st;
+    walk(func->body, st);
+    leave(st, -1);
+  }
+
+  // A branch to the label at `depth` leaves every arm that began with more
+  // than `depth` labels open; leaving the function (depth -1) leaves them all.
+  void leave(const FbxState& st, int64_t depth) {
+    if (!st.reachable) {
+      return;
+    }
+    for (Index i = 0; i < armLabels.size(); i++) {
+      if (int64_t(armLabels[i]) > depth && st.arms[i].reset &&
+          !st.arms[i].polled) {
+        starve("a budget reset on a path that does not poll");
       }
     }
   }
 
-  static void scan(FireboxLoopPollScan* self, Expression** currp) {
-    if ((*currp)->is<Loop>()) {
-      self->pushTask(doPostLoop, currp);
+  void branchTo(Name name, const FbxState& st) {
+    if (!st.reachable) {
+      return;
     }
-    PostWalker<FireboxLoopPollScan,
-               UnifiedExpressionVisitor<FireboxLoopPollScan>>::scan(self,
-                                                                    currp);
-    if ((*currp)->is<Loop>()) {
-      self->pushTask(doPreLoop, currp);
+    for (Index i = labels.size(); i-- > 0;) {
+      auto& label = labels[i];
+      if (label.name != name) {
+        continue;
+      }
+      leave(st, i);
+      if (label.isLoop) {
+        auto& facts = st.loops[label.loop];
+        if (!facts.polled && !(facts.decremented && facts.checked) &&
+            !label.failed) {
+          label.failed = true;
+          if (!unpolledLoops++) {
+            firstUnpolledFunction = function->name;
+          }
+        }
+      } else {
+        label.incoming.push_back(st);
+        label.incoming.back().loops.resize(label.loop);
+        label.incoming.back().arms.resize(label.arms);
+      }
+      return;
+    }
+    leave(st, -1);
+  }
+
+  void creditPoll(FbxState& st) {
+    if (!st.reachable) {
+      return;
+    }
+    for (auto& facts : st.loops) {
+      facts.polled = true;
+    }
+    for (auto& arm : st.arms) {
+      arm.polled = true;
     }
   }
 
-  void visitExpression(Expression* curr) {
-    if (auto* call = curr->dynCast<Call>()) {
-      if (call->target == poll && !open.empty()) {
-        open.back().polled = true;
-      }
+  void writeBudget(const FbxValue& value, FbxState& st) {
+    if (!st.reachable) {
+      // Code that normal execution never reaches writes the budget at most
+      // once per rewind.
+      st.forgetBudget();
+      return;
     }
-    BranchUtils::operateOnScopeNameUses(curr, [&](Name& name) {
-      for (auto i = open.size(); i > 0; i--) {
-        if (open[i - 1].name == name) {
-          open[i - 1].iterates = true;
-          break;
+    if (value.kind == FbxValue::Budget && value.c >= 0 && value.c <= throttle) {
+      if (value.c > 0) {
+        for (auto& facts : st.loops) {
+          facts.decremented = true;
         }
       }
-    });
+      for (auto it = st.locals.begin(); it != st.locals.end();) {
+        if (it->second.kind == FbxValue::Budget) {
+          it->second.c -= value.c;
+          ++it;
+        } else if (it->second.budgetRelative()) {
+          it = st.locals.erase(it);
+        } else {
+          ++it;
+        }
+      }
+      return;
+    }
+    if (value.kind == FbxValue::Const && value.c == throttle) {
+      if (st.arms.empty()) {
+        starve("a budget reset that is not reached only when the budget is "
+               "exhausted");
+      }
+      for (auto& arm : st.arms) {
+        arm.reset = true;
+      }
+      st.forgetBudget();
+      return;
+    }
+    starve("a budget write that is neither a decrement nor the reset");
+    st.forgetBudget();
+  }
+
+  FbxValue unary(Unary* curr, FbxValue v) {
+    if (curr->op != EqZInt32) {
+      return {};
+    }
+    switch (v.kind) {
+      case FbxValue::Const:
+        return FbxValue::constant(v.c == 0);
+      case FbxValue::Truthy:
+        return FbxValue::constant(0);
+      case FbxValue::Exhausted:
+        return {FbxValue::Positive};
+      case FbxValue::Positive:
+        return {FbxValue::Exhausted};
+      default:
+        return {};
+    }
+  }
+
+  // The test `budget <= bound`.
+  static FbxValue atMost(int64_t bound) {
+    if (bound == 0) {
+      return {FbxValue::Exhausted};
+    }
+    if (bound > 0) {
+      return {FbxValue::Covers};
+    }
+    return {};
+  }
+
+  // The test `budget >= bound`.
+  static FbxValue atLeast(int64_t bound) {
+    if (bound == 1) {
+      return {FbxValue::Positive};
+    }
+    return {};
+  }
+
+  FbxValue binary(Binary* curr, FbxValue l, FbxValue r) {
+    using K = FbxValue;
+    bool lc = l.kind == K::Const, rc = r.kind == K::Const;
+    int32_t a = int32_t(l.c), b = int32_t(r.c);
+    bool lb = l.kind == K::Budget, rb = r.kind == K::Budget;
+    auto boolean = [](K::Kind kind) {
+      return kind == K::Exhausted || kind == K::Positive;
+    };
+    switch (curr->op) {
+      case SubInt32:
+        if (lc && rc) {
+          return K::constant(int64_t(uint32_t(a) - uint32_t(b)));
+        }
+        if (lb && rc && l.c + b >= -throttle && l.c + b <= throttle) {
+          return {K::Budget, l.c + b};
+        }
+        return {};
+      case AddInt32:
+        if (lc && rc) {
+          return K::constant(int64_t(uint32_t(a) + uint32_t(b)));
+        }
+        if (lb && rc && l.c - b >= -throttle && l.c - b <= throttle) {
+          return {K::Budget, l.c - b};
+        }
+        if (rb && lc && r.c - a >= -throttle && r.c - a <= throttle) {
+          return {K::Budget, r.c - a};
+        }
+        return {};
+      case LeSInt32:
+        if (lc && rc) {
+          return K::constant(a <= b);
+        }
+        if (lb && rc) {
+          return atMost(int64_t(b) + l.c);
+        }
+        if (rb && lc) {
+          return atLeast(int64_t(a) + r.c);
+        }
+        return {};
+      case LtSInt32:
+        if (lc && rc) {
+          return K::constant(a < b);
+        }
+        if (lb && rc) {
+          return atMost(int64_t(b) + l.c - 1);
+        }
+        if (rb && lc) {
+          return atLeast(int64_t(a) + r.c + 1);
+        }
+        return {};
+      case GeSInt32:
+        if (lc && rc) {
+          return K::constant(a >= b);
+        }
+        if (lb && rc) {
+          return atLeast(int64_t(b) + l.c);
+        }
+        if (rb && lc) {
+          return atMost(int64_t(a) + r.c);
+        }
+        return {};
+      case GtSInt32:
+        if (lc && rc) {
+          return K::constant(a > b);
+        }
+        if (lb && rc) {
+          return atLeast(int64_t(b) + l.c + 1);
+        }
+        if (rb && lc) {
+          return atMost(int64_t(a) + r.c - 1);
+        }
+        return {};
+      case EqInt32:
+      case NeInt32: {
+        bool eq = curr->op == EqInt32;
+        if (lc && rc) {
+          return K::constant(eq ? a == b : a != b);
+        }
+        // A 0/1 test compared with a constant.
+        if (rc && boolean(l.kind) && (b == 0 || b == 1)) {
+          bool same = eq == (b == 1);
+          return {same ? l.kind
+                       : (l.kind == K::Exhausted ? K::Positive : K::Exhausted)};
+        }
+        if (lc && boolean(r.kind) && (a == 0 || a == 1)) {
+          bool same = eq == (a == 1);
+          return {same ? r.kind
+                       : (r.kind == K::Exhausted ? K::Positive : K::Exhausted)};
+        }
+        return {};
+      }
+      case OrInt32:
+        if (lc && rc) {
+          return K::constant(a | b);
+        }
+        if ((lc && a == 0)) {
+          return r;
+        }
+        if ((rc && b == 0)) {
+          return l;
+        }
+        if ((lc && a != 0) || (rc && b != 0) || l.kind == K::Truthy ||
+            r.kind == K::Truthy) {
+          return {K::Truthy};
+        }
+        if (l.kind == K::Exhausted || l.kind == K::Covers ||
+            r.kind == K::Exhausted || r.kind == K::Covers) {
+          return {K::Covers};
+        }
+        return {};
+      case AndInt32:
+        if (lc && rc) {
+          return K::constant(a & b);
+        }
+        if ((lc && a == 0) || (rc && b == 0)) {
+          return K::constant(0);
+        }
+        if (lc && a == 1 && boolean(r.kind)) {
+          return r;
+        }
+        if (rc && b == 1 && boolean(l.kind)) {
+          return l;
+        }
+        return {};
+      default:
+        return {};
+    }
+  }
+
+  // Sets `st` to the state on entry to a block that a thrown exception
+  // reaches from anywhere in `body`.
+  void enterOnThrow(FbxState& st, Expression* body) {
+    for (auto* set : FindAll<LocalSet>(body).list) {
+      st.locals.erase(set->index);
+    }
+    st.forgetBudget();
+  }
+
+  FbxValue walkChildren(Expression* curr, FbxState& st) {
+    FbxValue last;
+    for (auto* child : ChildIterator(curr)) {
+      last = walk(child, st);
+    }
+    return last;
+  }
+
+  FbxValue walk(Expression* curr, FbxState& st) {
+    switch (curr->_id) {
+      case Expression::BlockId: {
+        auto* block = curr->cast<Block>();
+        if (block->name.is()) {
+          labels.push_back({block->name,
+                            false,
+                            Index(st.loops.size()),
+                            Index(st.arms.size()),
+                            false,
+                            {}});
+        }
+        FbxValue last;
+        for (auto* child : block->list) {
+          last = walk(child, st);
+        }
+        if (block->name.is()) {
+          auto incoming = std::move(labels.back().incoming);
+          labels.pop_back();
+          for (auto& in : incoming) {
+            st.meet(in);
+            last = {};
+          }
+        }
+        return last;
+      }
+      case Expression::IfId: {
+        auto* iff = curr->cast<If>();
+        auto cond = walk(iff->condition, st);
+        if (cond.kind == FbxValue::Const || cond.kind == FbxValue::Truthy) {
+          bool takesTrue = cond.kind == FbxValue::Truthy || cond.c != 0;
+          auto* taken = takesTrue ? iff->ifTrue : iff->ifFalse;
+          auto* skipped = takesTrue ? iff->ifFalse : iff->ifTrue;
+          if (skipped) {
+            FbxState dead = st;
+            dead.reachable = false;
+            walk(skipped, dead);
+          }
+          return taken ? walk(taken, st) : FbxValue{};
+        }
+        bool exhaustedTrue =
+          cond.kind == FbxValue::Exhausted || cond.kind == FbxValue::Covers;
+        bool exhaustedFalse = cond.kind == FbxValue::Positive;
+        if (exhaustedTrue || exhaustedFalse) {
+          auto* arm = exhaustedTrue ? iff->ifTrue : iff->ifFalse;
+          auto* other = exhaustedTrue ? iff->ifFalse : iff->ifTrue;
+          FbxState exhausted = st;
+          exhausted.arms.push_back({});
+          armLabels.push_back(labels.size());
+          if (arm) {
+            walk(arm, exhausted);
+          }
+          bool armPolled = exhausted.arms.back().polled;
+          if (exhausted.reachable && exhausted.arms.back().reset &&
+              !armPolled) {
+            starve("a budget reset on a path that does not poll");
+          }
+          armLabels.pop_back();
+          exhausted.arms.pop_back();
+          if (exhausted.reachable && armPolled) {
+            for (auto& facts : exhausted.loops) {
+              facts.checked = true;
+            }
+          }
+          // The other path runs only while the budget is positive, which
+          // passes the test without a poll.
+          FbxState positive = st;
+          if (positive.reachable) {
+            for (auto& facts : positive.loops) {
+              facts.checked = true;
+            }
+          }
+          if (other) {
+            walk(other, positive);
+          }
+          st = exhausted;
+          st.meet(positive);
+          return {};
+        }
+        FbxState ifFalse = st;
+        walk(iff->ifTrue, st);
+        if (iff->ifFalse) {
+          walk(iff->ifFalse, ifFalse);
+        }
+        st.meet(ifFalse);
+        return {};
+      }
+      case Expression::LoopId: {
+        auto* loop = curr->cast<Loop>();
+        if (!loop->name.is() ||
+            !BranchUtils::BranchSeeker::has(loop->body, loop->name)) {
+          return walk(loop->body, st);
+        }
+        // The header is reached from outside and from every backedge, so
+        // only what no iteration changes is known there.
+        FbxState header = st;
+        if (!header.reachable) {
+          header.locals.clear();
+          header.reachable = true;
+        }
+        for (auto* set : FindAll<LocalSet>(loop->body).list) {
+          header.locals.erase(set->index);
+        }
+        header.forgetBudget();
+        header.loops.push_back({});
+        labels.push_back(
+          {loop->name, true, Index(header.loops.size() - 1), 0, false, {}});
+        auto value = walk(loop->body, header);
+        labels.pop_back();
+        header.loops.pop_back();
+        if (st.reachable) {
+          st = std::move(header);
+        } else {
+          header.reachable = false;
+          st = std::move(header);
+        }
+        return value;
+      }
+      case Expression::BreakId: {
+        auto* br = curr->cast<Break>();
+        if (br->value) {
+          walk(br->value, st);
+        }
+        FbxValue cond = FbxValue::constant(1);
+        if (br->condition) {
+          cond = walk(br->condition, st);
+        }
+        if (cond.kind == FbxValue::Const && cond.c == 0) {
+          return {};
+        }
+        branchTo(br->name, st);
+        if (cond.kind == FbxValue::Const || cond.kind == FbxValue::Truthy) {
+          st.reachable = false;
+        }
+        return {};
+      }
+      case Expression::SwitchId: {
+        auto* sw = curr->cast<Switch>();
+        walkChildren(curr, st);
+        std::unordered_set<Name> seen;
+        for (auto target : sw->targets) {
+          if (seen.insert(target).second) {
+            branchTo(target, st);
+          }
+        }
+        if (seen.insert(sw->default_).second) {
+          branchTo(sw->default_, st);
+        }
+        st.reachable = false;
+        return {};
+      }
+      case Expression::ReturnId:
+      case Expression::UnreachableId:
+      case Expression::ThrowId:
+      case Expression::ThrowRefId:
+      case Expression::RethrowId:
+        walkChildren(curr, st);
+        leave(st, -1);
+        st.reachable = false;
+        return {};
+      case Expression::CallId: {
+        auto* call = curr->cast<Call>();
+        walkChildren(curr, st);
+        if (call->target == poll) {
+          creditPoll(st);
+        }
+        st.forgetBudget();
+        if (call->isReturn) {
+          leave(st, -1);
+          st.reachable = false;
+        }
+        return {};
+      }
+      case Expression::LocalGetId: {
+        auto found = st.locals.find(curr->cast<LocalGet>()->index);
+        return found == st.locals.end() ? FbxValue{} : found->second;
+      }
+      case Expression::LocalSetId: {
+        auto* set = curr->cast<LocalSet>();
+        auto value = walk(set->value, st);
+        if (value.kind == FbxValue::Unknown) {
+          st.locals.erase(set->index);
+        } else {
+          st.locals[set->index] = value;
+        }
+        return set->isTee() ? value : FbxValue{};
+      }
+      case Expression::GlobalGetId: {
+        auto name = curr->cast<GlobalGet>()->name;
+        if (name == state) {
+          return FbxValue::constant(0);
+        }
+        if (name == budget) {
+          return {FbxValue::Budget, 0};
+        }
+        return {};
+      }
+      case Expression::GlobalSetId: {
+        auto* set = curr->cast<GlobalSet>();
+        auto value = walk(set->value, st);
+        if (set->name == budget) {
+          writeBudget(value, st);
+        }
+        return {};
+      }
+      case Expression::ConstId: {
+        auto* c = curr->cast<Const>();
+        if (c->type == Type::i32) {
+          return FbxValue::constant(c->value.geti32());
+        }
+        return {};
+      }
+      case Expression::UnaryId: {
+        auto* unary = curr->cast<Unary>();
+        return this->unary(unary, walk(unary->value, st));
+      }
+      case Expression::BinaryId: {
+        auto* bin = curr->cast<Binary>();
+        auto l = walk(bin->left, st);
+        auto r = walk(bin->right, st);
+        return binary(bin, l, r);
+      }
+      case Expression::TryId: {
+        auto* tryy = curr->cast<Try>();
+        FbxState thrown = st;
+        enterOnThrow(thrown, tryy->body);
+        walk(tryy->body, st);
+        for (auto* catchBody : tryy->catchBodies) {
+          FbxState caught = thrown;
+          walk(catchBody, caught);
+          st.meet(caught);
+        }
+        return {};
+      }
+      case Expression::TryTableId: {
+        auto* tryy = curr->cast<TryTable>();
+        FbxState thrown = st;
+        enterOnThrow(thrown, tryy->body);
+        for (auto dest : tryy->catchDests) {
+          branchTo(dest, thrown);
+        }
+        return walk(tryy->body, st);
+      }
+      default: {
+        walkChildren(curr, st);
+        BranchUtils::operateOnScopeNameUses(
+          curr, [&](Name& name) { branchTo(name, st); });
+        if (ShallowEffectAnalyzer(passOptions, module, curr).calls) {
+          st.forgetBudget();
+        }
+        if (curr->type == Type::unreachable) {
+          leave(st, -1);
+          st.reachable = false;
+        }
+        return {};
+      }
+    }
   }
 };
 
 } // anonymous namespace
 
 void certifyFireboxSignalPolls(Module& module) {
+  FireboxPollProvenance provenance;
+  {
+    std::lock_guard<std::mutex> lock(fireboxProvenanceMutex);
+    auto found = fireboxProvenance.find(&module);
+    if (found == fireboxProvenance.end()) {
+      Fatal() << "asyncify-firebox-signal-polls: no poll insertion ran on "
+                 "this module";
+    }
+    provenance = found->second;
+    fireboxProvenance.erase(found);
+  }
   Name expected = fireboxPollNamespace(module.memories.empty() ? 0 : 1,
                                        !module.memories.empty() &&
                                          module.memories[0]->is64());
-  Name poll;
+  bool inserted = false;
   for (const auto& function : module.functions) {
     if (function->imported() &&
         function->base == "__fbx_signal_poll_asyncify") {
-      if (function->module != expected ||
-          function->getSig() != Signature(Type::none, Type::i32) || poll) {
+      if (function->name != provenance.poll || function->module != expected ||
+          function->getSig() != Signature(Type::none, Type::i32)) {
         Fatal() << "asyncify-firebox-signal-polls: the output imports "
                 << function->module << ".__fbx_signal_poll_asyncify, which "
-                << "is not the one " << expected
-                << ".__fbx_signal_poll_asyncify () -> i32 its memory needs";
+                << "is not the " << expected
+                << ".__fbx_signal_poll_asyncify () -> i32 the insertion "
+                   "created";
       }
-      poll = function->name;
+      inserted = true;
     }
   }
-  if (!poll) {
+  if (!inserted) {
     Fatal() << "asyncify-firebox-signal-polls: the output contains no "
                "rewindable poll; the passes after the insertion removed every "
                "polled loop";
   }
-  FireboxLoopPollScan scan;
-  scan.poll = poll;
-  for (auto& function : module.functions) {
-    if (function->body) {
-      scan.walkFunctionInModule(function.get(), &module);
+  auto* budget = module.getGlobalOrNull(provenance.budget);
+  bool budgetExported = false;
+  for (const auto& exp : module.exports) {
+    if (exp->kind == ExternalKind::Global && exp->getInternalName() &&
+        *exp->getInternalName() == provenance.budget) {
+      budgetExported = true;
     }
   }
-  if (scan.unpolled) {
-    Fatal() << "asyncify-firebox-signal-polls: the output has " << scan.unpolled
+  auto* init =
+    budget && budget->init ? budget->init->dynCast<Const>() : nullptr;
+  if (!budget || budget->imported() || !budget->mutable_ ||
+      budget->type != Type::i32 || budgetExported || !init ||
+      init->value.geti32() != provenance.throttle) {
+    Fatal() << "asyncify-firebox-signal-polls: the output does not keep the "
+               "poll budget the insertion created as a private mutable i32 "
+               "starting at "
+            << provenance.throttle;
+  }
+  auto* state = module.getGlobalOrNull(ASYNCIFY_STATE);
+  if (!state || state->imported() || state->type != Type::i32) {
+    Fatal() << "asyncify-firebox-signal-polls: the output has no Asyncify "
+               "state global";
+  }
+  FbxPollCertifier certifier(module,
+                             provenance.poll,
+                             provenance.budget,
+                             state->name,
+                             provenance.throttle);
+  for (auto& function : module.functions) {
+    if (function->body) {
+      certifier.certify(function.get());
+    }
+  }
+  if (certifier.starvingWrites) {
+    Fatal() << "asyncify-firebox-signal-polls: the output has "
+            << certifier.starvingWrites
+            << " write(s) of the poll budget that could starve the poll (the "
+               "first in function "
+            << certifier.firstStarvingFunction << ": "
+            << certifier.firstStarvingWhat << ")";
+  }
+  if (certifier.unpolledLoops) {
+    Fatal() << "asyncify-firebox-signal-polls: the output has "
+            << certifier.unpolledLoops
             << " loop(s) that can iterate without a rewindable poll (the "
                "first in function "
-            << scan.firstUnpolledFunction << ")";
+            << certifier.firstUnpolledFunction << ")";
   }
 }
 

@@ -50,9 +50,12 @@ std::string read_possible_response_file(const std::string&);
 
 // Firebox #Q9M: a tool that may still refuse its invocation after its passes
 // run stages every file those passes write. Between begin() and commit(),
-// an Output opened on a named file writes a staged sibling of it instead;
-// commit() renames each staged file over its target, and a Fatal before that
-// removes them, so a refused invocation writes nothing.
+// an Output opened on a named file writes a staged sibling of the file that
+// name opens (its symlink referent, in its resolved directory, so aliases of
+// one file share one staged copy), and stdout is held in memory; commit()
+// renames each staged file over its target and then writes the held stdout,
+// and a Fatal before that removes them and drops it, so a refused invocation
+// writes nothing.
 namespace OutputStaging {
 void begin();
 void commit();

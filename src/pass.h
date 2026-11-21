@@ -464,6 +464,13 @@ private:
   // fresh instance, whether or not the module gives it a function to run on.
   void readFunctionParallelArguments(Pass* pass);
 
+  // Firebox #Q9M: a new instance of a function-parallel pass for one function
+  // or for the argument read. A pass's create() makes a bare object, so the
+  // instance is given the scheduled pass's name, instance argument and read
+  // record here: every clone reads the invocation's argument, and its reads
+  // reach the record the unused-argument check consults.
+  std::unique_ptr<Pass> createFunctionInstance(Pass* pass);
+
   // After running a pass, handle any changes due to
   // how the pass is defined, such as clearing away any
   // temporary data structures that the pass declares it

@@ -27,10 +27,14 @@
 #include <iostream>
 #include <limits>
 #include <mutex>
+#include <random>
+#include <sstream>
 
 #ifdef _WIN32
 #include <process.h>
 #else
+#include <climits>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -116,15 +120,82 @@ namespace {
 
 std::mutex stagingMutex;
 bool stagingActive = false;
-// (target, staged sibling) for every file opened while staging.
+// (target, staged sibling) for every file opened while staging. The target is
+// canonical (see canonicalTarget), so two spellings of one file share an entry.
 std::vector<std::pair<std::string, std::string>> stagedFiles;
+// What the passes write to stdout while staging, and where stdout went before.
+std::stringbuf stagedStdout;
+std::streambuf* realStdout = nullptr;
 
-int processId() {
+// A suffix no other process staging the same file uses. The pid alone may not
+// differ between processes (WASIX guests can share one), so it carries
+// randomness too.
+const std::string& stagingSuffix() {
+  static const std::string suffix = [] {
+    std::random_device device;
+    std::ostringstream out;
 #ifdef _WIN32
-  return _getpid();
+    out << _getpid();
 #else
-  return getpid();
+    out << getpid();
 #endif
+    out << '-' << std::hex << device() << device();
+    return out.str();
+  }();
+  return suffix;
+}
+
+#ifndef _WIN32
+// The file that opening `filename` for writing would write: a symlink is
+// followed to its referent (which need not exist yet), and the directory is
+// resolved, so aliases of one file name one target. On any failure the name
+// is kept as given and the open reports the error.
+std::string canonicalTarget(const std::string& filename) {
+  std::string path = filename;
+  for (int hops = 0; hops < 40; hops++) {
+    struct stat info;
+    if (lstat(path.c_str(), &info) != 0 || !S_ISLNK(info.st_mode)) {
+      break;
+    }
+    char link[PATH_MAX];
+    auto length = readlink(path.c_str(), link, sizeof(link) - 1);
+    if (length < 0) {
+      return filename;
+    }
+    std::string referent(link, length);
+    if (referent.empty() || referent[0] != '/') {
+      auto slash = path.rfind('/');
+      referent = (slash == std::string::npos ? "" : path.substr(0, slash + 1)) +
+                 referent;
+    }
+    path = referent;
+  }
+  auto slash = path.rfind('/');
+  std::string dir = slash == std::string::npos ? "." : path.substr(0, slash);
+  std::string name = slash == std::string::npos ? path : path.substr(slash + 1);
+  if (dir.empty()) {
+    dir = "/";
+  }
+  char resolved[PATH_MAX];
+  if (name.empty() || name == "." || name == ".." ||
+      !realpath(dir.c_str(), resolved)) {
+    return filename;
+  }
+  std::string result = resolved;
+  if (result.back() != '/') {
+    result += '/';
+  }
+  return result + name;
+}
+#else
+std::string canonicalTarget(const std::string& filename) { return filename; }
+#endif
+
+void restoreStdout() {
+  if (realStdout) {
+    std::cout.rdbuf(realStdout);
+    realStdout = nullptr;
+  }
 }
 
 void discardStagedFiles() {
@@ -137,24 +208,27 @@ void discardStagedFiles() {
     std::remove(staged.c_str());
   }
   stagedFiles.clear();
+  restoreStdout();
+  stagedStdout.str("");
   stagingActive = false;
   stagingMutex.unlock();
 }
 
 // The file an Output for `filename` writes: `filename` itself, or, while
-// staging, its staged sibling.
+// staging, the staged sibling of its canonical target.
 std::string outputPathFor(const std::string& filename) {
   std::lock_guard<std::mutex> lock(stagingMutex);
   if (!stagingActive) {
     return filename;
   }
-  for (auto& [target, staged] : stagedFiles) {
-    if (target == filename) {
+  auto target = canonicalTarget(filename);
+  for (auto& [existing, staged] : stagedFiles) {
+    if (existing == target) {
       return staged;
     }
   }
-  auto staged = filename + ".fbx-staged-" + std::to_string(processId());
-  stagedFiles.emplace_back(filename, staged);
+  auto staged = target + ".fbx-staged-" + stagingSuffix();
+  stagedFiles.emplace_back(target, staged);
   return staged;
 }
 
@@ -163,15 +237,23 @@ std::string outputPathFor(const std::string& filename) {
 void wasm::OutputStaging::begin() {
   std::lock_guard<std::mutex> lock(stagingMutex);
   stagingActive = true;
+  if (!realStdout) {
+    std::cout.flush();
+    realStdout = std::cout.rdbuf(&stagedStdout);
+  }
   wasm::setFatalCleanup(discardStagedFiles);
 }
 
 void wasm::OutputStaging::commit() {
   std::vector<std::pair<std::string, std::string>> files;
+  std::string printed;
   {
     std::lock_guard<std::mutex> lock(stagingMutex);
     files.swap(stagedFiles);
     stagingActive = false;
+    restoreStdout();
+    printed = stagedStdout.str();
+    stagedStdout.str("");
   }
   wasm::setFatalCleanup(nullptr);
   for (size_t i = 0; i < files.size(); i++) {
@@ -185,6 +267,7 @@ void wasm::OutputStaging::commit() {
               << "': " << strerror(error);
     }
   }
+  std::cout << printed << std::flush;
 }
 
 wasm::Output::Output(const std::string& filename, Flags::BinaryOption binary)

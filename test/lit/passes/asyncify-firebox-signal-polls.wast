@@ -7,6 +7,7 @@
 ;; DEFAULT-NOT: __fbx_signal_poll_asyncify
 ;; POLLED: (import "wasix_32v1" "__fbx_signal_poll_asyncify"
 ;; POLLED: (loop
+;; POLLED: (i32.le_s
 ;; POLLED: (call $__fbx_signal_poll_asyncify)
 ;; POLLED: (global.get $__asyncify_state)
 ;; REFUSE: asyncify-firebox-signal-polls requires whole-module Asyncify

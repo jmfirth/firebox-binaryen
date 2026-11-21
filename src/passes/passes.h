@@ -27,8 +27,11 @@ Pass* createAbstractTypeRefiningPass();
 Pass* createAlignmentLoweringPass();
 Pass* createAsyncifyPass();
 // Firebox: refuse a module that asked for asyncify-firebox-signal-polls unless
-// its final bytes carry the width-matched rewindable poll import and every loop
-// that can iterate calls it. Tools call this after their last pass.
+// its final bytes keep the width-matched rewindable poll import and budget that
+// the insertion in this process created, and every path of every loop that can
+// iterate polls (directly, or through the budget that polls at least once every
+// throttle iterations). Tools call this after their last pass, in the
+// invocation that inserted the polls.
 void certifyFireboxSignalPolls(Module& module);
 Pass* createAvoidReinterpretsPass();
 Pass* createCoalesceLocalsPass();

@@ -76,6 +76,20 @@
 ;; RUN: wasm-opt %s --symbolmap=%t.map --asyncify -o %t.sym.wasm
 ;; RUN: filecheck %s --check-prefix=SYMMAP < %t.map
 
+;; Two spellings of one file name one output, and a symlink's referent is
+;; written, not the link replaced.
+;; RUN: rm -rf %t.dir && mkdir %t.dir && cd %t.dir && wasm-opt %s --symbolmap=map --symbolmap=./map --asyncify -o out.wasm
+;; RUN: filecheck %s --check-prefix=SYMMAP < %t.dir/map
+;; RUN: echo SENTINEL > %t.dir/referent && ln -s referent %t.dir/link
+;; RUN: wasm-opt %s --symbolmap=%t.dir/link --asyncify -o %t.dir/out.wasm
+;; RUN: test -L %t.dir/link
+;; RUN: filecheck %s --check-prefix=SYMMAP < %t.dir/referent
+
+;; Nor does a refused invocation write to stdout; an accepted one prints.
+;; RUN: not wasm-opt %s --print --pass-arg=asyncify-firebox-signal-pollz -o %t.print.wasm > %t.print.out
+;; RUN: not test -s %t.print.out
+;; RUN: wasm-opt %s --print -o %t.print.wasm | filecheck %s --check-prefix=MEMOK
+
 ;; EARLY: (func $spin
 ;; READ: (import "wasix_32v1" "__fbx_signal_poll_asyncify"
 ;; TYPO: unknown or unused pass argument(s): asyncify-firebox-signal-pollz

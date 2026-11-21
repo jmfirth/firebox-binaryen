@@ -38,6 +38,12 @@
 ;; RUN: echo '(module (import "wasix_32v1" "__fbx_signal_poll" (func (result i32))) (memory 1) (export "memory" (memory 0)) (func (export "spin") (param i32) (loop $l (br_if $l (local.get 0)))))' > %t.live.wat
 ;; RUN: wasm-opt %t.live.wat --asyncify --pass-arg=asyncify-firebox-signal-polls -O2 -S -o - | filecheck %s --check-prefix=OK32
 
+;; A module that already imports the rewindable poll is refused, even when a
+;; re-export would keep that import after -O2 removes the only loop.
+;; RUN: echo '(module (import "wasix_32v1" "__fbx_signal_poll" (func (result i32))) (import "wasix_32v1" "__fbx_signal_poll_asyncify" (func $pa (result i32))) (memory 1) (export "memory" (memory 0)) (export "keep" (func $pa)) (func $dead (param i32) (loop $l (br_if $l (local.get 0)))))' > %t.pre.wat
+;; RUN: not wasm-opt %t.pre.wat --asyncify --pass-arg=asyncify-firebox-signal-polls -O2 -o %t.pre.out 2>&1 | filecheck %s --check-prefix=PREEXIST
+;; RUN: not test -e %t.pre.out
+
 ;; The positive control: the WASIX import of the module's width and a loop.
 ;; RUN: echo '(module (import "wasix_64v1" "__fbx_signal_poll" (func (result i32))) (memory i64 1) (func (param i32) (loop $l (br_if $l (local.get 0)))))' > %t.ok64.wat
 ;; RUN: wasm-opt %t.ok64.wat --enable-memory64 --asyncify --pass-arg=asyncify-firebox-signal-polls -S -o - | filecheck %s --check-prefix=OK64
@@ -52,6 +58,7 @@
 ;; NOMEM: the module has 0 memories
 ;; TWOMEM: the module has 2 memories
 ;; DEAD: the output contains no rewindable poll; the passes after the insertion removed every polled loop
+;; PREEXIST: the module already imports wasix_32v1.__fbx_signal_poll_asyncify, so the polls this pass inserts could not be told apart from it
 ;; OK32: (import "wasix_32v1" "__fbx_signal_poll_asyncify"
 
 (module

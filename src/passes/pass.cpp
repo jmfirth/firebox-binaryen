@@ -939,11 +939,19 @@ uint64_t parseNumericPassArgument(const std::string& key,
   return result;
 }
 
+std::unique_ptr<Pass> PassRunner::createFunctionInstance(Pass* pass) {
+  auto instance = pass->create();
+  instance->name = pass->name;
+  instance->passArg = pass->passArg;
+  instance->passArgRead = pass->passArgRead;
+  return instance;
+}
+
 void PassRunner::readFunctionParallelArguments(Pass* pass) {
   if (options.passesToSkip.contains(pass->name)) {
     return;
   }
-  auto instance = pass->create();
+  auto instance = createFunctionInstance(pass);
   instance->setPassRunner(this);
   instance->readArguments();
 }
@@ -1143,7 +1151,7 @@ void PassRunner::runPassOnFunction(Pass* pass, Function* func) {
   }
 
   // Function-parallel passes get a new instance per function
-  auto instance = pass->create();
+  auto instance = createFunctionInstance(pass);
   instance->setPassRunner(this);
   instance->runOnFunction(wasm, func);
   handleAfterEffects(pass, func);
