@@ -2045,12 +2045,13 @@ struct FbxPollCertifier {
   std::vector<Label> labels;
   // For each open exhausted arm, how many labels were open when it began.
   std::vector<Index> armLabels;
-  // For each open try body, the states at which something in it may throw,
-  // and how many loops and arms were open at the try.
+  // For each open try body, what holds at every point in it that may throw
+  // (the meet of those states), and how many loops and arms were open at the
+  // try.
   struct ThrowSink {
     Index loops;
     Index arms;
-    std::vector<FbxState> states;
+    FbxState thrown;
   };
   std::vector<ThrowSink> throwSinks;
 
@@ -2137,29 +2138,26 @@ struct FbxPollCertifier {
       }
     }
     for (auto& sink : throwSinks) {
-      sink.states.push_back(st);
-      auto& thrown = sink.states.back();
+      FbxState thrown = st;
       thrown.loops.resize(sink.loops);
       thrown.arms.resize(sink.arms);
       thrown.forgetBudget();
+      sink.thrown.meet(thrown);
     }
   }
 
   void openTry(const FbxState& st) {
-    throwSinks.push_back({Index(st.loops.size()), Index(st.arms.size()), {}});
+    FbxState none = st;
+    none.reachable = false;
+    throwSinks.push_back({Index(st.loops.size()), Index(st.arms.size()), none});
   }
 
   // The state on entry to the try's handlers: what holds at every point that
   // may throw. With no such point a handler is unreachable.
-  FbxState closeTry(const FbxState& at) {
-    auto sink = std::move(throwSinks.back());
+  FbxState closeTry() {
+    auto thrown = std::move(throwSinks.back().thrown);
     throwSinks.pop_back();
-    FbxState caught = at;
-    caught.reachable = false;
-    for (auto& thrown : sink.states) {
-      caught.meet(thrown);
-    }
-    return caught;
+    return thrown;
   }
 
   void creditPoll(FbxState& st) {
@@ -2619,7 +2617,7 @@ struct FbxPollCertifier {
         auto* tryy = curr->cast<Try>();
         openTry(st);
         walk(tryy->body, st);
-        FbxState thrown = closeTry(st);
+        FbxState thrown = closeTry();
         for (auto* catchBody : tryy->catchBodies) {
           FbxState caught = thrown;
           walk(catchBody, caught);
@@ -2631,12 +2629,9 @@ struct FbxPollCertifier {
         auto* tryy = curr->cast<TryTable>();
         openTry(st);
         auto value = walk(tryy->body, st);
-        auto sink = std::move(throwSinks.back());
-        throwSinks.pop_back();
-        for (auto& thrown : sink.states) {
-          for (auto dest : tryy->catchDests) {
-            branchTo(dest, thrown);
-          }
+        FbxState thrown = closeTry();
+        for (auto dest : tryy->catchDests) {
+          branchTo(dest, thrown);
         }
         return value;
       }
