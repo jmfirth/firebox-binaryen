@@ -105,11 +105,14 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/.git)
 endif()
 
 # Firebox: a packager that builds from an exported tree (no .git) names the
-# exact source identity itself, for example
+# exact source it built, for example
 #   -DFBX_TRANSFORM_IDENTITY="binaryen <commit>; l2t-pass <revision>"
-# so `--version` prints the transform identity rather than a bare number.
+# so `--version` prints that provenance rather than a bare number. It names
+# the source only, not the executable: the same source built with another
+# compiler, runtime or libc prints the same string, so a cache must key on
+# the executable's bytes, never on this.
 set(FBX_TRANSFORM_IDENTITY "" CACHE STRING
-    "Exact source identity appended to the version string")
+    "Source provenance appended to the version string")
 if(FBX_TRANSFORM_IDENTITY)
   set(PROJECT_VERSION "${PROJECT_VERSION} (${FBX_TRANSFORM_IDENTITY})")
 endif()
