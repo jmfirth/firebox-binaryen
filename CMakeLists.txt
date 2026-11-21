@@ -104,6 +104,16 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/.git)
   endif()
 endif()
 
+# Firebox: a packager that builds from an exported tree (no .git) names the
+# exact source identity itself, for example
+#   -DFBX_TRANSFORM_IDENTITY="binaryen <commit>; l2t-pass <revision>"
+# so `--version` prints the transform identity rather than a bare number.
+set(FBX_TRANSFORM_IDENTITY "" CACHE STRING
+    "Exact source identity appended to the version string")
+if(FBX_TRANSFORM_IDENTITY)
+  set(PROJECT_VERSION "${PROJECT_VERSION} (${FBX_TRANSFORM_IDENTITY})")
+endif()
+
 configure_file(config.h.in config.h)
 
 # Configure threads

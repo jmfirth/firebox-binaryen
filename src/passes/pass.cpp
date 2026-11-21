@@ -14,8 +14,11 @@
  * limitations under the License.
  */
 
+#include <algorithm>
 #include <chrono>
+#include <mutex>
 #include <sstream>
+#include <unordered_set>
 
 #ifdef __linux__
 #include <unistd.h>
@@ -868,8 +871,113 @@ static void dumpWasm(Name name, Module* wasm, const PassOptions& options) {
   writer.writeBinary(*wasm, fullName + ".wasm");
 }
 
+namespace {
+
+// Firebox #Q9M. Every global pass argument a pass in this tree reads, with the
+// passes that read it. Keys named after a pass are not here: the tools store
+// those on the pass instance, and refuse them when that pass is not enabled.
+// A key missing from this table is still accepted whenever a pass reads it; the
+// table only matters for a pass that ran and returned before reading.
+const std::vector<std::pair<std::string, std::vector<std::string>>>&
+knownGlobalArguments() {
+  static const std::vector<std::pair<std::string, std::vector<std::string>>>
+    known = {
+      {"asyncify-addlist", {"asyncify"}},
+      {"asyncify-asserts", {"asyncify"}},
+      {"asyncify-blacklist", {"asyncify"}},
+      {"asyncify-export-globals", {"asyncify"}},
+      {"asyncify-firebox-signal-polls", {"asyncify"}},
+      {"asyncify-ignore-imports", {"asyncify"}},
+      {"asyncify-ignore-indirect", {"asyncify"}},
+      {"asyncify-import-globals", {"asyncify"}},
+      {"asyncify-imports", {"asyncify"}},
+      {"asyncify-in-secondary-memory", {"asyncify"}},
+      {"asyncify-memory", {"asyncify"}},
+      {"asyncify-onlylist", {"asyncify"}},
+      {"asyncify-propagate-addlist", {"asyncify"}},
+      {"asyncify-relocatable", {"asyncify"}},
+      {"asyncify-removelist", {"asyncify"}},
+      {"asyncify-secondary-memory-size", {"asyncify"}},
+      {"asyncify-verbose", {"asyncify"}},
+      {"asyncify-whitelist", {"asyncify"}},
+      {"directize-initial-contents-immutable", {"directize"}},
+      {"legalize-js-interface-export-originals",
+       {"legalize-js-interface", "legalize-and-prune-js-interface"}},
+      {"legalize-js-interface-exported-helpers",
+       {"legalize-js-interface", "legalize-and-prune-js-interface"}},
+      {"max-func-params", {"fpcast-emu"}},
+      {"monomorphize-min-benefit", {"monomorphize", "monomorphize-always"}},
+      {"optimize-instructions-never-fold-or-reorder",
+       {"optimize-instructions"}},
+      {"post-emscripten-side-module", {"post-emscripten"}},
+      {"remove-unused-brs-never-unconditionalize", {"remove-unused-brs"}},
+      {"separate-data-segments-global-base", {"separate-data-segments"}},
+      {"stack-check-handler", {"stack-check"}},
+      {"string-constants-module",
+       {"string-lowering",
+        "string-lowering-magic-imports",
+        "string-lowering-magic-imports-assert",
+        "string-lifting"}},
+    };
+  return known;
+}
+
+// Process-wide: passes read arguments from copies of the options, on worker
+// threads, and nested runners run passes of their own.
+std::mutex usageMutex;
+std::unordered_set<std::string>& queriedArguments() {
+  static std::unordered_set<std::string> keys;
+  return keys;
+}
+std::unordered_set<std::string>& passesRun() {
+  static std::unordered_set<std::string> names;
+  return names;
+}
+
+} // anonymous namespace
+
+void PassOptions::noteArgumentQueried(const std::string& key) {
+  std::lock_guard<std::mutex> lock(usageMutex);
+  queriedArguments().insert(key);
+}
+
+std::vector<std::string> PassOptions::getUnusedArguments() const {
+  std::vector<std::string> unused;
+  {
+    std::lock_guard<std::mutex> lock(usageMutex);
+    for (auto& [key, value] : arguments) {
+      if (queriedArguments().contains(key)) {
+        continue;
+      }
+      bool ownerRan = false;
+      for (auto& [knownKey, owners] : knownGlobalArguments()) {
+        if (knownKey != key) {
+          continue;
+        }
+        for (auto& owner : owners) {
+          ownerRan = ownerRan || passesRun().contains(owner);
+        }
+      }
+      if (!ownerRan) {
+        unused.push_back(key);
+      }
+    }
+  }
+  std::sort(unused.begin(), unused.end());
+  return unused;
+}
+
 void PassRunner::run() {
   static const int passDebug = getPassDebug();
+  {
+    // Firebox #Q9M: remember which passes ran (see getUnusedArguments).
+    std::lock_guard<std::mutex> lock(usageMutex);
+    for (auto& pass : passes) {
+      if (!options.passesToSkip.contains(pass->name)) {
+        passesRun().insert(pass->name);
+      }
+    }
+  }
   // Emit logging information when asked for. At passDebug level 1+ we log
   // the main passes, while in 2 we also log nested ones. Note that for
   // nested ones we can only emit their name - we can't validate, or save the

@@ -18,6 +18,8 @@
 #define wasm_pass_h
 
 #include <functional>
+#include <string>
+#include <vector>
 
 #include "support/mixed_arena.h"
 #include "support/utilities.h"
@@ -264,8 +266,24 @@ struct PassOptions {
     return PassOptions(); // defaults are to not optimize
   }
 
+  // Firebox #Q9M: the keys of `arguments` that had no possible effect, in
+  // sorted order. A key is used when a pass read it, or when it is a known
+  // argument of a pass that ran (a pass may return before reading an argument
+  // that does not apply to this module). Anything else is a misspelled or
+  // unsupported opt-in, or an opt-in to a pass that never ran, and a tool that
+  // accepts it silently emits output the caller did not ask for. Tools call
+  // this after running their passes and refuse a non-empty result.
+  std::vector<std::string> getUnusedArguments() const;
+
 private:
-  bool hasArgument(std::string key) { return arguments.contains(key); }
+  // Records `key` as read, process-wide: passes read from copies of these
+  // options, possibly on worker threads.
+  static void noteArgumentQueried(const std::string& key);
+
+  bool hasArgument(std::string key) {
+    noteArgumentQueried(key);
+    return arguments.contains(key);
+  }
 
   std::string getArgument(std::string key, std::string errorTextIfMissing) {
     if (!hasArgument(key)) {

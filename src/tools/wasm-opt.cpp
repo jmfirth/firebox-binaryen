@@ -465,6 +465,22 @@ For more on how to optimize effectively, see
     }
   }
 
+  // Firebox #Q9M: refuse a pass argument that had no possible effect. Stock
+  // wasm-opt accepts any --pass-arg key and ignores the ones nothing uses, so a
+  // misspelled or unsupported opt-in (for example a Firebox signal-poll
+  // argument given to a build without that pass) exits 0 with output that
+  // silently lacks the requested transform. Refusing before any output is
+  // written makes that failure loud.
+  if (auto unused = options.passOptions.getUnusedArguments(); !unused.empty()) {
+    std::string keys;
+    for (auto& key : unused) {
+      keys += (keys.empty() ? "" : ", ") + key;
+    }
+    Fatal() << "unknown or unused pass argument(s): " << keys
+            << " (no pass that ran reads them; refusing rather than "
+               "ignoring them)";
+  }
+
   if (fuzzExecAfter) {
     results.check(wasm);
   }
