@@ -54,6 +54,11 @@ struct OptimizationOptions : public ToolOptions {
     // The main argument of the pass, if applicable.
     std::optional<std::string> argument;
 
+    // Firebox #Q9M: how the pass instance created from this entry used
+    // `argument` (see PassArgumentReadRecord).
+    PassArgumentReadRecord argumentRead =
+      std::make_shared<std::atomic<int>>(int(PassArgumentRead::None));
+
     // The optimize and shrink levels to run the pass with, if specified. If not
     // specified then the defaults are used.
     std::optional<int> optimizeLevel;
@@ -436,7 +441,7 @@ struct OptimizationOptions : public ToolOptions {
         passRunner.options.shrinkLevel = passOptions.shrinkLevel;
       } else {
         // This is a normal pass. Add it to the queue for execution.
-        passRunner.add(pass.name, pass.argument);
+        passRunner.add(pass.name, pass.argument, pass.argumentRead);
 
         // Normal passes do not set their own optimize/shrinkLevels.
         assert(!pass.optimizeLevel);

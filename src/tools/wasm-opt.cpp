@@ -26,6 +26,7 @@
 #include "ir/module-utils.h"
 #include "optimization-options.h"
 #include "pass.h"
+#include "passes/passes.h"
 #include "shell-interface.h"
 #include "spec-wrapper.h"
 #include "support/command-line.h"
@@ -408,6 +409,11 @@ For more on how to optimize effectively, see
 
   bool translateToExnref = wasm.features.hasExceptionHandling() && emitExnref;
 
+  // Firebox #Q9M: a file a pass writes (a symbol map, separated data, a
+  // BINARYEN_PASS_DEBUG dump) is staged until the checks after the passes
+  // accept the invocation, so a refused invocation writes nothing.
+  OutputStaging::begin();
+
   if (!options.runningPasses()) {
     if (!options.quiet && !translateToExnref) {
       std::cerr << "warning: no passes specified, not doing any work\n";
@@ -467,24 +473,47 @@ For more on how to optimize effectively, see
   // written makes that failure loud.
   {
     auto unused = options.passOptions.getUnusedArguments();
+    auto discarded = options.passOptions.getDiscardedArgumentValues();
     for (auto& info : options.passes) {
       // An instance argument (`--foo=ARG`, `--pass-arg=foo@ARG`) its pass
-      // never read: the pass ignores it, or was skipped.
-      if (info.argument &&
-          !options.passOptions.passArgumentWasRead(info.name)) {
+      // instance never read: the pass ignores it, or was skipped. One it read
+      // only for presence discarded its value.
+      if (!info.argument) {
+        continue;
+      }
+      auto read = PassArgumentRead(info.argumentRead->load());
+      if (read == PassArgumentRead::None) {
         unused.push_back(info.name + "=" + *info.argument);
+      } else if (read == PassArgumentRead::Presence && *info.argument != "1") {
+        discarded.push_back(info.name + "=" + *info.argument);
       }
     }
-    if (!unused.empty()) {
-      std::string keys;
-      for (auto& key : unused) {
-        keys += (keys.empty() ? "" : ", ") + key;
+    auto join = [](const std::vector<std::string>& keys) {
+      std::string joined;
+      for (auto& key : keys) {
+        joined += (joined.empty() ? "" : ", ") + key;
       }
-      Fatal() << "unknown or unused pass argument(s): " << keys
+      return joined;
+    };
+    if (!unused.empty()) {
+      Fatal() << "unknown or unused pass argument(s): " << join(unused)
               << " (no pass that ran reads them; refusing rather than "
                  "ignoring them)";
     }
+    if (!discarded.empty()) {
+      Fatal() << "pass argument value(s) given to flag(s): " << join(discarded)
+              << " (the passes read only whether the flag is present; "
+                 "refusing rather than discarding the value)";
+    }
   }
+
+  // Firebox: a requested rewindable poll is certified on the final module,
+  // after every pass, not at insertion: a later pass can remove polled code.
+  if (options.passOptions.arguments.contains("asyncify-firebox-signal-polls")) {
+    certifyFireboxSignalPolls(wasm);
+  }
+
+  OutputStaging::commit();
 
   if (emitSpecWrapper.size() > 0) {
     std::ofstream outfile;

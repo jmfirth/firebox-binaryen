@@ -809,10 +809,15 @@ void PassRunner::addDefaultGlobalOptimizationPrePasses() {
   //       which can lead to more opportunities for global effects to matter.
 }
 
-void PassRunner::add(std::string passName, std::optional<std::string> passArg) {
+void PassRunner::add(std::string passName,
+                     std::optional<std::string> passArg,
+                     PassArgumentReadRecord passArgRead) {
   auto pass = PassRegistry::get()->createPass(passName);
   if (passArg) {
     pass->setPassArg(*passArg);
+  }
+  if (passArgRead) {
+    pass->setPassArgReadRecord(std::move(passArgRead));
   }
 
   doAdd(std::move(pass));
@@ -876,9 +881,9 @@ void PassOptions::noteArgumentQueried(const std::string& key) const {
   argumentUsage->queried.insert(key);
 }
 
-void PassOptions::notePassArgumentRead(const std::string& passName) const {
+void PassOptions::noteArgumentValueRead(const std::string& key) const {
   std::lock_guard<std::mutex> lock(argumentUsage->mutex);
-  argumentUsage->passArgumentsRead.insert(passName);
+  argumentUsage->valueRead.insert(key);
 }
 
 std::vector<std::string> PassOptions::getUnusedArguments() const {
@@ -895,9 +900,52 @@ std::vector<std::string> PassOptions::getUnusedArguments() const {
   return unused;
 }
 
-bool PassOptions::passArgumentWasRead(const std::string& passName) const {
-  std::lock_guard<std::mutex> lock(argumentUsage->mutex);
-  return argumentUsage->passArgumentsRead.contains(passName);
+std::vector<std::string> PassOptions::getDiscardedArgumentValues() const {
+  std::vector<std::string> discarded;
+  {
+    std::lock_guard<std::mutex> lock(argumentUsage->mutex);
+    for (auto& [key, value] : arguments) {
+      if (argumentUsage->queried.contains(key) &&
+          !argumentUsage->valueRead.contains(key) && value != "1") {
+        discarded.push_back(key + "@" + value);
+      }
+    }
+  }
+  std::sort(discarded.begin(), discarded.end());
+  return discarded;
+}
+
+uint64_t parseNumericPassArgument(const std::string& key,
+                                  const std::string& value,
+                                  uint64_t max) {
+  uint64_t result = 0;
+  bool valid = !value.empty();
+  for (char c : value) {
+    if (c < '0' || c > '9') {
+      valid = false;
+      break;
+    }
+    uint64_t digit = c - '0';
+    if (result > (max - digit) / 10) {
+      valid = false;
+      break;
+    }
+    result = result * 10 + digit;
+  }
+  if (!valid) {
+    Fatal() << key << "@" << value << ": the value must be a decimal number "
+            << "no larger than " << max;
+  }
+  return result;
+}
+
+void PassRunner::readFunctionParallelArguments(Pass* pass) {
+  if (options.passesToSkip.contains(pass->name)) {
+    return;
+  }
+  auto instance = pass->create();
+  instance->setPassRunner(this);
+  instance->readArguments();
 }
 
 void PassRunner::run() {
@@ -936,6 +984,7 @@ void PassRunner::run() {
       }
       auto before = std::chrono::steady_clock::now();
       if (pass->isFunctionParallel()) {
+        readFunctionParallelArguments(pass.get());
         // function-parallel passes should get a new instance per function
         ModuleUtils::iterDefinedFunctions(
           *wasm, [&](Function* func) { runPassOnFunction(pass.get(), func); });
@@ -1015,6 +1064,7 @@ void PassRunner::run() {
     };
     for (auto& pass : passes) {
       if (pass->isFunctionParallel()) {
+        readFunctionParallelArguments(pass.get());
         stack.push_back(pass.get());
       } else {
         flush();
@@ -1167,11 +1217,21 @@ bool PassRunner::shouldPreserveDWARF() {
   return true;
 }
 
+void Pass::notePassArgRead(PassArgumentRead how) {
+  if (!passArgRead) {
+    return;
+  }
+  int wanted = int(how);
+  int seen = passArgRead->load();
+  while (seen < wanted && !passArgRead->compare_exchange_weak(seen, wanted)) {
+  }
+}
+
 bool Pass::hasArgument(const std::string& key) {
   // An argument with the name of the pass is stored on the instance. Other
   // arguments are in the global storage.
   if (key == name) {
-    getPassOptions().notePassArgumentRead(name);
+    notePassArgRead(PassArgumentRead::Presence);
     return passArg.has_value();
   }
   return getPassOptions().hasArgument(key);
@@ -1183,14 +1243,17 @@ std::string Pass::getArgument(const std::string& key,
     Fatal() << errorTextIfMissing;
   }
 
-  return (key == name) ? *passArg
-                       : getPassOptions().getArgument(key, errorTextIfMissing);
+  if (key == name) {
+    notePassArgRead(PassArgumentRead::Value);
+    return *passArg;
+  }
+  return getPassOptions().getArgument(key, errorTextIfMissing);
 }
 
 std::string Pass::getArgumentOrDefault(const std::string& key,
                                        const std::string& defaultValue) {
   if (key == name) {
-    getPassOptions().notePassArgumentRead(name);
+    notePassArgRead(PassArgumentRead::Value);
     return passArg.value_or(defaultValue);
   }
 

@@ -47,6 +47,12 @@ inline Destination bit_cast(const Source& source) {
   return destination;
 }
 
+// Firebox #Q9M: run by Fatal just before the process exits, so a refused
+// invocation can discard files it staged (see OutputStaging in file.h).
+using FatalCleanup = void (*)();
+void setFatalCleanup(FatalCleanup cleanup);
+FatalCleanup getFatalCleanup();
+
 // For fatal errors which could arise from input (i.e. not assertion failures)
 class Fatal {
 private:
@@ -61,6 +67,9 @@ public:
 #ifndef THROW_ON_FATAL
   [[noreturn]] ~Fatal() {
     std::cerr << buffer.str() << std::endl;
+    if (auto cleanup = getFatalCleanup()) {
+      cleanup();
+    }
     // Use _Exit here to avoid calling static destructors. This avoids deadlocks
     // in (for example) the thread worker pool, where workers hold a lock while
     // performing their work.

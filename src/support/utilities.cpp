@@ -16,6 +16,7 @@
 
 #include "utilities.h"
 
+#include <atomic>
 #include <cassert>
 #include <cstdlib>
 #include <iostream>
@@ -23,6 +24,12 @@
 #if __has_feature(address_sanitizer) || defined(__SANITIZE_ADDRESS__)
 #include "sanitizer/common_interface_defs.h"
 #endif
+
+static std::atomic<wasm::FatalCleanup> fatalCleanup{nullptr};
+
+void wasm::setFatalCleanup(FatalCleanup cleanup) { fatalCleanup = cleanup; }
+
+wasm::FatalCleanup wasm::getFatalCleanup() { return fatalCleanup.load(); }
 
 [[noreturn]] void
 wasm::handle_unreachable(const char* msg, const char* file, unsigned line) {

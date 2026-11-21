@@ -344,6 +344,7 @@
 
 #include "asmjs/shared-constants.h"
 #include "cfg/liveness-traversal.h"
+#include "ir/branch-utils.h"
 #include "ir/effects.h"
 #include "ir/find_all.h"
 #include "ir/linear-execution.h"
@@ -1730,12 +1731,39 @@ private:
 // handler called by one of those polls can fork, but there is no rewind site
 // for the loop the signal interrupted. Emit the poll here so the ordinary
 // Asyncify analysis captures that site and its callers.
-static void addFireboxSignalPolls(Module& module) {
+//
+// Firebox: the WASIX ABI names its width in the import namespace, and that
+// width is the width of the module's one linear memory: wasix_32v1 for an i32
+// memory, wasix_64v1 for an i64 memory. `memories` and `is64` describe the
+// module as the caller gave it, before Asyncify adds or selects a memory.
+static Name fireboxPollNamespace(Index memories, bool is64) {
+  if (memories != 1) {
+    Fatal() << "asyncify-firebox-signal-polls: the module has " << memories
+            << " memories; the WASIX poll's width is the width of the "
+               "module's one linear memory, so it cannot be chosen";
+  }
+  return is64 ? Name("wasix_64v1") : Name("wasix_32v1");
+}
+
+static void
+addFireboxSignalPolls(Module& module, Index memories, bool memoryIs64) {
   constexpr int throttle = 1024;
+  Name expected = fireboxPollNamespace(memories, memoryIs64);
   Name importModule;
   for (const auto& function : module.functions) {
-    if (function->base == "__fbx_signal_poll" &&
-        (function->module == "wasix_32v1" || function->module == "wasix_64v1") &&
+    if (function->imported() && function->base == "__fbx_signal_poll" &&
+        (function->module == "wasix_32v1" ||
+         function->module == "wasix_64v1") &&
+        function->module != expected) {
+      Fatal() << "asyncify-firebox-signal-polls: the module imports "
+              << function->module << ".__fbx_signal_poll, but its memory is "
+              << (memoryIs64 ? "i64" : "i32") << ", whose poll is " << expected
+              << ".__fbx_signal_poll";
+    }
+  }
+  for (const auto& function : module.functions) {
+    if (function->imported() && function->base == "__fbx_signal_poll" &&
+        function->module == expected &&
         function->getSig() == Signature(Type::none, Type::i32)) {
       importModule = function->module;
       break;
@@ -1816,6 +1844,107 @@ static void addFireboxSignalPolls(Module& module) {
   }
 }
 
+namespace {
+
+// Firebox: one pass over a function's loops, recording for each loop whether
+// a branch targets it (whether it can iterate) and whether its own body, not
+// counting nested loops, calls the rewindable poll.
+struct FireboxLoopPollScan
+  : public PostWalker<FireboxLoopPollScan,
+                      UnifiedExpressionVisitor<FireboxLoopPollScan>> {
+  Name poll;
+  struct Open {
+    Name name;
+    bool iterates = false;
+    bool polled = false;
+  };
+  std::vector<Open> open;
+  Index unpolled = 0;
+  Name firstUnpolledFunction;
+
+  static void doPreLoop(FireboxLoopPollScan* self, Expression** currp) {
+    self->open.push_back({(*currp)->cast<Loop>()->name});
+  }
+
+  static void doPostLoop(FireboxLoopPollScan* self, Expression** currp) {
+    auto loop = self->open.back();
+    self->open.pop_back();
+    if (loop.iterates && !loop.polled) {
+      if (!self->unpolled++) {
+        self->firstUnpolledFunction = self->getFunction()->name;
+      }
+    }
+  }
+
+  static void scan(FireboxLoopPollScan* self, Expression** currp) {
+    if ((*currp)->is<Loop>()) {
+      self->pushTask(doPostLoop, currp);
+    }
+    PostWalker<FireboxLoopPollScan,
+               UnifiedExpressionVisitor<FireboxLoopPollScan>>::scan(self,
+                                                                    currp);
+    if ((*currp)->is<Loop>()) {
+      self->pushTask(doPreLoop, currp);
+    }
+  }
+
+  void visitExpression(Expression* curr) {
+    if (auto* call = curr->dynCast<Call>()) {
+      if (call->target == poll && !open.empty()) {
+        open.back().polled = true;
+      }
+    }
+    BranchUtils::operateOnScopeNameUses(curr, [&](Name& name) {
+      for (auto i = open.size(); i > 0; i--) {
+        if (open[i - 1].name == name) {
+          open[i - 1].iterates = true;
+          break;
+        }
+      }
+    });
+  }
+};
+
+} // anonymous namespace
+
+void certifyFireboxSignalPolls(Module& module) {
+  Name expected = fireboxPollNamespace(module.memories.empty() ? 0 : 1,
+                                       !module.memories.empty() &&
+                                         module.memories[0]->is64());
+  Name poll;
+  for (const auto& function : module.functions) {
+    if (function->imported() &&
+        function->base == "__fbx_signal_poll_asyncify") {
+      if (function->module != expected ||
+          function->getSig() != Signature(Type::none, Type::i32) || poll) {
+        Fatal() << "asyncify-firebox-signal-polls: the output imports "
+                << function->module << ".__fbx_signal_poll_asyncify, which "
+                << "is not the one " << expected
+                << ".__fbx_signal_poll_asyncify () -> i32 its memory needs";
+      }
+      poll = function->name;
+    }
+  }
+  if (!poll) {
+    Fatal() << "asyncify-firebox-signal-polls: the output contains no "
+               "rewindable poll; the passes after the insertion removed every "
+               "polled loop";
+  }
+  FireboxLoopPollScan scan;
+  scan.poll = poll;
+  for (auto& function : module.functions) {
+    if (function->body) {
+      scan.walkFunctionInModule(function.get(), &module);
+    }
+  }
+  if (scan.unpolled) {
+    Fatal() << "asyncify-firebox-signal-polls: the output has " << scan.unpolled
+            << " loop(s) that can iterate without a rewindable poll (the "
+               "first in function "
+            << scan.firstUnpolledFunction << ")";
+  }
+}
+
 static std::string getFullImportName(Name module, Name base) {
   return module.toString() + '.' + base.toString();
 }
@@ -1826,13 +1955,21 @@ struct Asyncify : public Pass {
 
   void run(Module* module) override {
     bool optimize = getPassOptions().optimizeLevel > 0;
+    // Firebox: the module's memories as the caller gave them, before a memory
+    // is added or selected below; the WASIX poll's width follows them.
+    Index fireboxMemories = module->memories.size();
+    bool fireboxMemoryIs64 =
+      fireboxMemories == 1 && module->memories[0]->is64();
 
     // Find which things can change the state.
     auto stateChangingImports = String::trim(read_possible_response_file(
       getArgumentOrDefault("asyncify-imports", "")));
-    auto ignoreImports = getArgumentOrDefault("asyncify-ignore-imports", "");
+    // Firebox #Q9M: asyncify-ignore-imports is a flag (it ignores every
+    // import), so it is read for its presence; a value given to it is refused
+    // as discarded rather than taken as a list.
+    auto ignoreImports = hasArgument("asyncify-ignore-imports");
     bool allImportsCanChangeState =
-      stateChangingImports == "" && ignoreImports == "";
+      stateChangingImports == "" && !ignoreImports;
     String::Split listedImports(stateChangingImports,
                                 String::Split::NewLineOr(","));
     // canIndirectChangeState is the default.  asyncify-ignore-indirect sets it
@@ -1914,7 +2051,10 @@ struct Asyncify : public Pass {
     // Ensure there is a memory, as we need it.
 
     if (secondaryMemory) {
-      Address secondaryMemorySize = std::stoi(secondaryMemorySizeString);
+      Address secondaryMemorySize =
+        parseNumericPassArgument("asyncify-secondary-memory-size",
+                                 secondaryMemorySizeString,
+                                 UINT32_MAX);
       asyncifyMemory = createSecondaryMemory(module, secondaryMemorySize);
     } else {
       if (memoryGiven) {
@@ -1951,7 +2091,7 @@ struct Asyncify : public Pass {
           !removeList.empty() || !onlyList.empty()) {
         Fatal() << "asyncify-firebox-signal-polls requires whole-module Asyncify";
       }
-      addFireboxSignalPolls(*module);
+      addFireboxSignalPolls(*module, fireboxMemories, fireboxMemoryIs64);
     }
 
     auto canImportChangeState = [&](Name module, Name base) {

@@ -276,6 +276,15 @@ struct ToolOptions : public Options {
   }
 
   virtual void addPassArg(const std::string& key, const std::string& value) {
+    // Firebox #Q9M: a key given twice with different values would silently
+    // keep only the last one, and nothing could tell that the first was
+    // discarded.
+    auto existing = passOptions.arguments.find(key);
+    if (existing != passOptions.arguments.end() && existing->second != value) {
+      Fatal() << "--pass-arg=" << key << " was given twice with different "
+              << "values (" << existing->second << " and " << value
+              << "); only the last would be used";
+    }
     passOptions.arguments[key] = value;
   }
 

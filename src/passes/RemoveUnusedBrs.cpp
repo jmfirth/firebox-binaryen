@@ -1144,9 +1144,14 @@ struct RemoveUnusedBrs : public WalkerPass<PostWalker<RemoveUnusedBrs>> {
     return false;
   }
 
-  void doWalkFunction(Function* func) {
+  // Firebox #Q9M: see Pass::readArguments.
+  void readArguments() override {
     neverUnconditionalize =
       hasArgument("remove-unused-brs-never-unconditionalize");
+  }
+
+  void doWalkFunction(Function* func) {
+    readArguments();
 
     // multiple cycles may be needed
     do {

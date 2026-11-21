@@ -35,7 +35,8 @@ struct LimitSegments : public Pass {
   void run(Module* module) override {
     Index maxDataSegments;
     if (hasArgument("limit-segments")) {
-      maxDataSegments = std::stoul(getArgument("limit-segments", ""));
+      maxDataSegments = parseNumericPassArgument(
+        "limit-segments", getArgument("limit-segments", ""), UINT32_MAX);
     } else {
       maxDataSegments = WebLimitations::MaxDataSegments;
     }

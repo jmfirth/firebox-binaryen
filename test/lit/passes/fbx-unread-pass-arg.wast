@@ -43,6 +43,39 @@
 ;; Every unread key is named, sorted.
 ;; RUN: not wasm-opt %s --asyncify --pass-arg=zz-unread --pass-arg=aa-unread -o %t.two.wasm 2>&1 | filecheck %s --check-prefix=TWO
 
+;; A key given twice with different values is refused (only the last would be
+;; used); the same value twice is accepted.
+;; RUN: not wasm-opt %s --asyncify --pass-arg=asyncify-memory@misspelled --pass-arg=asyncify-memory@memory -o %t.rep.wasm 2>&1 | filecheck %s --check-prefix=REPEAT
+;; RUN: wasm-opt %s --asyncify --pass-arg=asyncify-memory@memory --pass-arg=asyncify-memory@memory -S -o - | filecheck %s --check-prefix=MEMOK
+
+;; A numeric value is a whole decimal number, not its leading digits.
+;; RUN: not wasm-opt %s --enable-multimemory --asyncify --pass-arg=asyncify-in-secondary-memory --pass-arg=asyncify-secondary-memory-size@2typo -o %t.num.wasm 2>&1 | filecheck %s --check-prefix=NUMERIC
+;; RUN: not wasm-opt %s --limit-segments=5x -o %t.num2.wasm 2>&1 | filecheck %s --check-prefix=NUMERIC2
+;; RUN: wasm-opt %s --enable-multimemory --asyncify --pass-arg=asyncify-in-secondary-memory --pass-arg=asyncify-secondary-memory-size@2 -S -o - | filecheck %s --check-prefix=MEMOK
+
+;; A flag's value is refused rather than discarded; the bare flag and @1 are
+;; the flag.
+;; RUN: not wasm-opt %s --asyncify --pass-arg=asyncify-firebox-signal-polls@0 -o %t.flag.wasm 2>&1 | filecheck %s --check-prefix=FLAGVAL
+;; RUN: not wasm-opt %s --asyncify --pass-arg=asyncify-ignore-imports@wasix_32v1.proc_fork -o %t.flag2.wasm 2>&1 | filecheck %s --check-prefix=IGNOREVAL
+;; RUN: wasm-opt %s --asyncify --pass-arg=asyncify-firebox-signal-polls@1 -S -o - | filecheck %s --check-prefix=READ
+;; RUN: wasm-opt %s --asyncify --pass-arg=asyncify-ignore-imports -S -o - | filecheck %s --check-prefix=MEMOK
+
+;; A function-parallel pass reads its arguments even when the module has no
+;; defined function for it to run on.
+;; RUN: echo '(module (import "env" "f" (func (param i32))))' > %t.nofunc.wat
+;; RUN: wasm-opt %t.nofunc.wat -O2 --pass-arg=optimize-instructions-never-fold-or-reorder --pass-arg=remove-unused-brs-never-unconditionalize -o %t.nofunc.wasm
+
+;; A file a pass writes is not written, or overwritten, by a refused
+;; invocation, whether the refusal comes after the passes or inside one; an
+;; accepted invocation writes it.
+;; RUN: echo SENTINEL > %t.map
+;; RUN: not wasm-opt %s --symbolmap=%t.map --asyncify --pass-arg=asyncify-firebox-signal-pollz -o %t.sym.wasm
+;; RUN: filecheck %s --check-prefix=SENTINEL < %t.map
+;; RUN: not wasm-opt %s --symbolmap=%t.map --asyncify --pass-arg=asyncify-memory@nosuch -o %t.sym.wasm
+;; RUN: filecheck %s --check-prefix=SENTINEL < %t.map
+;; RUN: wasm-opt %s --symbolmap=%t.map --asyncify -o %t.sym.wasm
+;; RUN: filecheck %s --check-prefix=SYMMAP < %t.map
+
 ;; EARLY: (func $spin
 ;; READ: (import "wasix_32v1" "__fbx_signal_poll_asyncify"
 ;; TYPO: unknown or unused pass argument(s): asyncify-firebox-signal-pollz
@@ -55,6 +88,13 @@
 ;; SECSIZE: asyncify-secondary-memory-size applies only with asyncify-in-secondary-memory
 ;; MEMOK: (func $spin
 ;; TWO: unknown or unused pass argument(s): aa-unread, zz-unread
+;; REPEAT: --pass-arg=asyncify-memory was given twice with different values (misspelled and memory)
+;; NUMERIC: asyncify-secondary-memory-size@2typo: the value must be a decimal number
+;; NUMERIC2: limit-segments@5x: the value must be a decimal number
+;; FLAGVAL: pass argument value(s) given to flag(s): asyncify-firebox-signal-polls@0
+;; IGNOREVAL: pass argument value(s) given to flag(s): asyncify-ignore-imports@wasix_32v1.proc_fork
+;; SENTINEL: SENTINEL
+;; SYMMAP: spin
 
 (module
   (import "wasix_32v1" "__fbx_signal_poll" (func $legacy (result i32)))

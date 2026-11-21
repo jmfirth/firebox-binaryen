@@ -243,10 +243,15 @@ struct OptimizeInstructions
   // In rare cases we make a change to a type, and will do a refinalize.
   bool refinalize = false;
 
-  void doWalkFunction(Function* func) {
-    fastMath = getPassOptions().fastMath;
+  // Firebox #Q9M: see Pass::readArguments.
+  void readArguments() override {
     neverFold = neverReorder =
       hasArgument("optimize-instructions-never-fold-or-reorder");
+  }
+
+  void doWalkFunction(Function* func) {
+    fastMath = getPassOptions().fastMath;
+    readArguments();
 
     // First, scan locals.
     {

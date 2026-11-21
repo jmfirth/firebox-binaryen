@@ -90,7 +90,8 @@ struct ExtractFunctionIndex : public Pass {
         Fatal() << "Expected numeric function index";
       }
     }
-    Index i = std::stoi(index);
+    Index i =
+      parseNumericPassArgument("extract-function-index", index, UINT32_MAX);
     if (i >= module->functions.size()) {
       Fatal() << "Out of bounds function index " << i << "! (module has only "
               << module->functions.size() << " functions)";

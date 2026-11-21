@@ -622,8 +622,11 @@ struct Monomorphize : public Pass {
   }
 
   void applyArguments() {
-    MinPercentBenefit = std::stoul(getArgumentOrDefault(
-      "monomorphize-min-benefit", std::to_string(MinPercentBenefit)));
+    MinPercentBenefit = parseNumericPassArgument(
+      "monomorphize-min-benefit",
+      getArgumentOrDefault("monomorphize-min-benefit",
+                           std::to_string(MinPercentBenefit)),
+      UINT32_MAX);
   }
 
   // Try to optimize a call.

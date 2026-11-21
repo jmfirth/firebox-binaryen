@@ -41,7 +41,8 @@ struct SeparateDataSegments : public Pass {
       getArgument("separate-data-segments-global-base",
                   "SeparateDataSegments usage: wasm-opt "
                   "--pass-arg=separate-data-segments-global-base@NUMBER");
-    Address base = std::stoi(baseStr);
+    Address base = parseNumericPassArgument(
+      "separate-data-segments-global-base", baseStr, UINT32_MAX);
     size_t lastEnd = 0;
     for (auto& seg : module->dataSegments) {
       if (seg->isPassive()) {

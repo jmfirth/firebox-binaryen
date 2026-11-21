@@ -19,10 +19,20 @@
 #include "support/path.h"
 #include "support/utilities.h"
 
+#include <cerrno>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <limits>
+#include <mutex>
+
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 #define DEBUG_TYPE "file"
 
@@ -102,6 +112,81 @@ template std::string wasm::read_file<>(const std::string&, Flags::BinaryOption);
 template std::vector<char> wasm::read_file<>(const std::string&,
                                              Flags::BinaryOption);
 
+namespace {
+
+std::mutex stagingMutex;
+bool stagingActive = false;
+// (target, staged sibling) for every file opened while staging.
+std::vector<std::pair<std::string, std::string>> stagedFiles;
+
+int processId() {
+#ifdef _WIN32
+  return _getpid();
+#else
+  return getpid();
+#endif
+}
+
+void discardStagedFiles() {
+  // Called from Fatal, possibly on a worker thread; never block on a lock a
+  // failing writer may hold.
+  if (!stagingMutex.try_lock()) {
+    return;
+  }
+  for (auto& [target, staged] : stagedFiles) {
+    std::remove(staged.c_str());
+  }
+  stagedFiles.clear();
+  stagingActive = false;
+  stagingMutex.unlock();
+}
+
+// The file an Output for `filename` writes: `filename` itself, or, while
+// staging, its staged sibling.
+std::string outputPathFor(const std::string& filename) {
+  std::lock_guard<std::mutex> lock(stagingMutex);
+  if (!stagingActive) {
+    return filename;
+  }
+  for (auto& [target, staged] : stagedFiles) {
+    if (target == filename) {
+      return staged;
+    }
+  }
+  auto staged = filename + ".fbx-staged-" + std::to_string(processId());
+  stagedFiles.emplace_back(filename, staged);
+  return staged;
+}
+
+} // anonymous namespace
+
+void wasm::OutputStaging::begin() {
+  std::lock_guard<std::mutex> lock(stagingMutex);
+  stagingActive = true;
+  wasm::setFatalCleanup(discardStagedFiles);
+}
+
+void wasm::OutputStaging::commit() {
+  std::vector<std::pair<std::string, std::string>> files;
+  {
+    std::lock_guard<std::mutex> lock(stagingMutex);
+    files.swap(stagedFiles);
+    stagingActive = false;
+  }
+  wasm::setFatalCleanup(nullptr);
+  for (size_t i = 0; i < files.size(); i++) {
+    auto& [target, staged] = files[i];
+    if (std::rename(staged.c_str(), target.c_str()) != 0) {
+      auto error = errno;
+      for (size_t j = i; j < files.size(); j++) {
+        std::remove(files[j].second.c_str());
+      }
+      Fatal() << "Failed moving staged output '" << staged << "' to '" << target
+              << "': " << strerror(error);
+    }
+  }
+}
+
 wasm::Output::Output(const std::string& filename, Flags::BinaryOption binary)
   : outfile(), out([this, filename, binary]() {
       // Ensure a single return at the very end, to avoid clang-tidy warnings
@@ -116,7 +201,7 @@ wasm::Output::Output(const std::string& filename, Flags::BinaryOption binary)
         if (binary == Flags::Binary) {
           flags |= std::ofstream::binary;
         }
-        outfile.open(wasm::Path::to_path(filename), flags);
+        outfile.open(wasm::Path::to_path(outputPathFor(filename)), flags);
         if (!outfile.is_open()) {
           Fatal() << "Failed opening output file '" << filename
                   << "': " << strerror(errno);

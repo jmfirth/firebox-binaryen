@@ -17,6 +17,8 @@
 #ifndef wasm_pass_h
 #define wasm_pass_h
 
+#include <atomic>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -148,10 +150,23 @@ struct PassArgumentUsage {
   std::mutex mutex;
   // Global argument keys a pass asked about.
   std::unordered_set<std::string> queried;
-  // Passes that read their own instance argument (`--foo=ARG`, or
-  // `--pass-arg=foo@ARG` given after `--foo`).
-  std::unordered_set<std::string> passArgumentsRead;
+  // Global argument keys whose value a pass read, not just their presence.
+  std::unordered_set<std::string> valueRead;
 };
+
+// Firebox #Q9M: how one pass instance used its own instance argument
+// (`--foo=ARG`, or `--pass-arg=foo@ARG` given after `--foo`). The tool that
+// created the instance keeps the other reference, so the record is per
+// instance, not per pass name.
+enum class PassArgumentRead : int { None = 0, Presence = 1, Value = 2 };
+using PassArgumentReadRecord = std::shared_ptr<std::atomic<int>>;
+
+// Firebox #Q9M: the decimal value of a numeric pass argument, refused unless
+// the whole value is a decimal number no larger than `max`. std::stoul and
+// friends stop at the first non-digit, so "2typo" would silently mean 2.
+uint64_t parseNumericPassArgument(const std::string& key,
+                                  const std::string& value,
+                                  uint64_t max = UINT64_MAX);
 
 struct PassOptions {
   friend Pass;
@@ -292,16 +307,18 @@ struct PassOptions {
   // non-empty result before writing anything.
   std::vector<std::string> getUnusedArguments() const;
 
-  // Firebox #Q9M: whether a pass named `passName` read its own instance
-  // argument. Tools refuse an instance argument its pass never read.
-  bool passArgumentWasRead(const std::string& passName) const;
+  // Firebox #Q9M: the `key@value` of every argument whose presence a pass
+  // read but whose value none did, when the value is not the "1" that a bare
+  // `--pass-arg=key` stores. Those keys are flags, so the value was discarded;
+  // tools refuse them like unread keys.
+  std::vector<std::string> getDiscardedArgumentValues() const;
 
   std::shared_ptr<PassArgumentUsage> argumentUsage =
     std::make_shared<PassArgumentUsage>();
 
 private:
   void noteArgumentQueried(const std::string& key) const;
-  void notePassArgumentRead(const std::string& passName) const;
+  void noteArgumentValueRead(const std::string& key) const;
 
   bool hasArgument(std::string key) {
     noteArgumentQueried(key);
@@ -312,6 +329,7 @@ private:
     if (!hasArgument(key)) {
       Fatal() << errorTextIfMissing;
     }
+    noteArgumentValueRead(key);
     return arguments[key];
   }
 
@@ -319,6 +337,7 @@ private:
     if (!hasArgument(key)) {
       return default_;
     }
+    noteArgumentValueRead(key);
     return arguments[key];
   }
 };
@@ -360,7 +379,8 @@ struct PassRunner {
 
   // Add a pass using its name.
   void add(std::string passName,
-           std::optional<std::string> passArg = std::nullopt);
+           std::optional<std::string> passArg = std::nullopt,
+           PassArgumentReadRecord passArgRead = nullptr);
 
   // Add a pass given an instance.
   void add(std::unique_ptr<Pass> pass) { doAdd(std::move(pass)); }
@@ -439,6 +459,10 @@ private:
 
   void runPass(Pass* pass);
   void runPassOnFunction(Pass* pass, Function* func);
+
+  // Firebox #Q9M: let a function-parallel pass read its arguments once, on a
+  // fresh instance, whether or not the module gives it a function to run on.
+  void readFunctionParallelArguments(Pass* pass);
 
   // After running a pass, handle any changes due to
   // how the pass is defined, such as clearing away any
@@ -522,7 +546,20 @@ public:
   // to imports must override this to return true.
   virtual bool addsEffects() { return false; }
 
+  // Firebox #Q9M: read every global argument the pass accepts. A
+  // function-parallel pass that reads its arguments per function overrides
+  // this and calls it from its per-function code; the runner also calls it
+  // once on a fresh instance, so a module with no defined function, where no
+  // per-function instance runs, still credits the arguments the pass accepts.
+  virtual void readArguments() {}
+
   void setPassArg(const std::string& value) { passArg = value; }
+
+  // Firebox #Q9M: where this instance records how it used its instance
+  // argument (see PassArgumentReadRecord).
+  void setPassArgReadRecord(PassArgumentReadRecord record) {
+    passArgRead = std::move(record);
+  }
 
   std::string name;
 
@@ -547,6 +584,9 @@ protected:
   // the runner / passOptions and therefore are global for all instances of a
   // pass.
   std::optional<std::string> passArg;
+  PassArgumentReadRecord passArgRead;
+
+  void notePassArgRead(PassArgumentRead how);
 
   Pass() = default;
   Pass(const Pass&) = default;

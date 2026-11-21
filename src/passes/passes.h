@@ -20,11 +20,16 @@
 namespace wasm {
 
 class Pass;
+class Module;
 
 // Normal passes:
 Pass* createAbstractTypeRefiningPass();
 Pass* createAlignmentLoweringPass();
 Pass* createAsyncifyPass();
+// Firebox: refuse a module that asked for asyncify-firebox-signal-polls unless
+// its final bytes carry the width-matched rewindable poll import and every loop
+// that can iterate calls it. Tools call this after their last pass.
+void certifyFireboxSignalPolls(Module& module);
 Pass* createAvoidReinterpretsPass();
 Pass* createCoalesceLocalsPass();
 Pass* createCoalesceLocalsWithLearningPass();
