@@ -55,7 +55,9 @@ std::string read_possible_response_file(const std::string&);
 // one file share one staged copy), and stdout is held in memory; commit()
 // renames each staged file over its target and then writes the held stdout,
 // and a Fatal before that removes them and drops it, so a refused invocation
-// writes nothing.
+// writes nothing. A target that exists and is not a regular file (/dev/null,
+// a FIFO) cannot have a sibling renamed over it, so what is written to it is
+// held in memory like stdout and written to it at commit.
 namespace OutputStaging {
 void begin();
 void commit();

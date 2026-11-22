@@ -25,6 +25,7 @@
 #include "ir/type-updating.h"
 #include "pass.h"
 #include "support/bits.h"
+#include "support/file.h"
 #include "support/stdckdint.h"
 #include "support/string.h"
 #include "support/utilities.h"
@@ -1341,14 +1342,16 @@ void WasmBinaryWriter::writeSourceMapUrl() {
 }
 
 void WasmBinaryWriter::writeSymbolMap() {
-  std::ofstream file(symbolMap);
+  // Firebox: through Output, so a tool that stages its outputs stages this.
+  Output output(symbolMap, Flags::Text);
+  auto& file = output.getStream();
   auto write = [&](Function* func) {
     file << getFunctionIndex(func->name) << ":" << func->name.view()
          << std::endl;
   };
   ModuleUtils::iterImportedFunctions(*wasm, write);
   ModuleUtils::iterDefinedFunctions(*wasm, write);
-  file.close();
+  file.flush();
 }
 
 void WasmBinaryWriter::initializeDebugInfo() {

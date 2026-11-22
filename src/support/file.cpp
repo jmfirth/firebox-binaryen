@@ -26,6 +26,7 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <random>
 #include <sstream>
@@ -123,6 +124,10 @@ bool stagingActive = false;
 // (target, staged sibling) for every file opened while staging. The target is
 // canonical (see canonicalTarget), so two spellings of one file share an entry.
 std::vector<std::pair<std::string, std::string>> stagedFiles;
+// (target, contents) for every target that exists and is not a regular file
+// (a device such as /dev/null, a FIFO, a socket): no sibling can be renamed
+// over it, so what is written is held in memory and written to it at commit.
+std::vector<std::pair<std::string, std::shared_ptr<std::stringbuf>>> heldFiles;
 // What the passes write to stdout while staging, and where stdout went before.
 std::stringbuf stagedStdout;
 std::streambuf* realStdout = nullptr;
@@ -208,10 +213,36 @@ void discardStagedFiles() {
     std::remove(staged.c_str());
   }
   stagedFiles.clear();
+  heldFiles.clear();
   restoreStdout();
   stagedStdout.str("");
   stagingActive = false;
   stagingMutex.unlock();
+}
+
+// While staging, the in-memory buffer an Output for `filename` writes when its
+// target exists and is not a regular file; otherwise null.
+std::streambuf* heldBufferFor(const std::string& filename) {
+#ifndef _WIN32
+  std::lock_guard<std::mutex> lock(stagingMutex);
+  if (!stagingActive) {
+    return nullptr;
+  }
+  auto target = canonicalTarget(filename);
+  struct stat info;
+  if (stat(target.c_str(), &info) != 0 || S_ISREG(info.st_mode)) {
+    return nullptr;
+  }
+  for (auto& [existing, held] : heldFiles) {
+    if (existing == target) {
+      return held.get();
+    }
+  }
+  heldFiles.emplace_back(target, std::make_shared<std::stringbuf>());
+  return heldFiles.back().second.get();
+#else
+  return nullptr;
+#endif
 }
 
 // The file an Output for `filename` writes: `filename` itself, or, while
@@ -246,10 +277,12 @@ void wasm::OutputStaging::begin() {
 
 void wasm::OutputStaging::commit() {
   std::vector<std::pair<std::string, std::string>> files;
+  std::vector<std::pair<std::string, std::shared_ptr<std::stringbuf>>> held;
   std::string printed;
   {
     std::lock_guard<std::mutex> lock(stagingMutex);
     files.swap(stagedFiles);
+    held.swap(heldFiles);
     stagingActive = false;
     restoreStdout();
     printed = stagedStdout.str();
@@ -265,6 +298,15 @@ void wasm::OutputStaging::commit() {
       }
       Fatal() << "Failed moving staged output '" << staged << "' to '" << target
               << "': " << strerror(error);
+    }
+  }
+  for (auto& [target, contents] : held) {
+    std::ofstream out(wasm::Path::to_path(target),
+                      std::ofstream::out | std::ofstream::binary);
+    auto bytes = contents->str();
+    if (!out.is_open() || !out.write(bytes.data(), bytes.size())) {
+      Fatal() << "Failed writing held output to '" << target
+              << "': " << strerror(errno);
     }
   }
   std::cout << printed << std::flush;
@@ -284,12 +326,16 @@ wasm::Output::Output(const std::string& filename, Flags::BinaryOption binary)
         if (binary == Flags::Binary) {
           flags |= std::ofstream::binary;
         }
-        outfile.open(wasm::Path::to_path(outputPathFor(filename)), flags);
-        if (!outfile.is_open()) {
-          Fatal() << "Failed opening output file '" << filename
-                  << "': " << strerror(errno);
+        if (auto* held = heldBufferFor(filename)) {
+          buffer = held;
+        } else {
+          outfile.open(wasm::Path::to_path(outputPathFor(filename)), flags);
+          if (!outfile.is_open()) {
+            Fatal() << "Failed opening output file '" << filename
+                    << "': " << strerror(errno);
+          }
+          buffer = outfile.rdbuf();
         }
-        buffer = outfile.rdbuf();
       }
       return buffer;
     }()) {}

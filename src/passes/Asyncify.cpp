@@ -1782,12 +1782,24 @@ Name firstFireboxTailCall(Module& module) {
 // can iterate through them with no loop. The set is conservative, and every
 // cycle passes through at least one member:
 //  - a function in a cycle of direct calls (a self-call included);
-//  - a function whose address is taken (in an element segment, or by a
-//    `ref.func` anywhere): an indirect call, a `call_ref`, a continuation, or a
-//    host holding the reference can reach it, and that edge can close a cycle;
-//  - an exported function, which the host can call again while it runs.
+//  - a function whose address is taken: an indirect call, a `call_ref`, a
+//    continuation, or a host holding the reference can reach it, and that edge
+//    can close a cycle;
+//  - an exported function, or the start function, which the host calls.
 // A function that makes no call (other than to `poll`, the poll the insertion
 // adds) cannot lie on a cycle and is left out.
+//
+// A function's address is taken by a `ref.func` naming it, and Binaryen holds
+// a `ref.func` only in code. Every place a module holds code is scanned:
+//  - function bodies (a `ref.func` there also covers `table.set`,
+//    `table.fill`, `table.grow`, `cont.new` and anything else that stores a
+//    reference it is given);
+//  - every module-level expression, through Walker::walkModuleCode: table
+//    initializers, global initializers, element segment offsets and items
+//    (active, passive and declarative alike), and data segment offsets.
+// Any other funcref the module or the host can hold was first made by one of
+// these: an imported table or global holds only what the host put there, and
+// the host can name only exports or references the module gave it.
 std::unordered_set<Name> fireboxCycleFunctions(Module& module, Name poll) {
   std::vector<Function*> defined;
   std::unordered_map<Name, Index> indexOf;
@@ -1816,21 +1828,12 @@ std::unordered_set<Name> fireboxCycleFunctions(Module& module, Name poll) {
     void visitRefFunc(RefFunc* curr) { taken.push_back(curr->func); }
   };
   std::unordered_set<Name> takenNames;
-  auto noteTaken = [&](Expression* expr) {
-    if (expr) {
-      for (auto* ref : FindAll<RefFunc>(expr).list) {
-        takenNames.insert(ref->func);
-      }
-    }
-  };
-  for (auto& segment : module.elementSegments) {
-    for (auto* item : segment->data) {
-      noteTaken(item);
-    }
-  }
-  for (auto& global : module.globals) {
-    noteTaken(global->init);
-  }
+  struct ModuleCode : PostWalker<ModuleCode> {
+    std::unordered_set<Name>* taken;
+    void visitRefFunc(RefFunc* curr) { taken->insert(curr->func); }
+  } moduleCode;
+  moduleCode.taken = &takenNames;
+  moduleCode.walkModuleCode(&module);
   Index n = defined.size();
   std::vector<std::vector<Index>> edges(n);
   std::vector<bool> calls(n, false), selfCall(n, false);
@@ -1910,6 +1913,9 @@ std::unordered_set<Name> fireboxCycleFunctions(Module& module, Name poll) {
     if (exp->kind == ExternalKind::Function && exp->getInternalName()) {
       members.insert(*exp->getInternalName());
     }
+  }
+  if (module.start) {
+    members.insert(module.start);
   }
   std::unordered_set<Name> result;
   for (auto name : members) {
@@ -2109,9 +2115,10 @@ namespace {
 // only if nothing else refills the budget, so the certifier also proves, for
 // the whole module, that the budget is written only by decrements and by a
 // reset to `throttle`. A reset is reached only inside an exhausted arm (the
-// arm of a `budget <= 0` test), every path out of such an arm (by an exception
-// too) resets the budget before its poll, and a loop inside the arm polls in
-// every iteration that resets. The budget is an i32 that a decrement wraps, so
+// arm of a `budget <= 0` test), at most once and before the arm's poll, every
+// path out of such an arm (by an exception too) has reset and polled, and a
+// loop inside the arm polls in every iteration that resets. So every refill is
+// followed by a poll. The budget is an i32 that a decrement wraps, so
 // each decrement is tested before any other decrement, call, throw, loop
 // iteration or return; the budget then stays within [1 - 2 * throttle,
 // throttle], and never wraps.
@@ -2154,10 +2161,12 @@ struct FbxLoopFacts {
   bool reset = false;
 };
 
-// What every path through an open exhausted arm has done so far (must).
+// What every path through an open exhausted arm has done so far (must), and
+// whether some path has polled (may).
 struct FbxArmFacts {
   bool reset = false;
   bool polled = false;
+  bool mayHavePolled = false;
 };
 
 struct FbxState {
@@ -2195,6 +2204,7 @@ struct FbxState {
     for (Index i = 0; i < arms.size(); i++) {
       arms[i].reset &= other.arms[i].reset;
       arms[i].polled &= other.arms[i].polled;
+      arms[i].mayHavePolled |= other.arms[i].mayHavePolled;
     }
   }
 
@@ -2413,6 +2423,7 @@ struct FbxPollCertifier {
     }
     for (auto& arm : st.arms) {
       arm.polled = true;
+      arm.mayHavePolled = true;
     }
   }
 
@@ -2460,8 +2471,14 @@ struct FbxPollCertifier {
         starve("a budget reset that is not reached only when the budget is "
                "exhausted");
       } else {
-        // The innermost arm licenses the reset; a loop that began inside it
-        // must poll in every iteration that resets.
+        // The innermost arm licenses the reset, once: a second reset after its
+        // poll would refill the budget with no poll to follow, and with a call
+        // between them (recursion) the stretch with no poll would grow with
+        // depth. A loop that began inside the arm must poll in every iteration
+        // that resets.
+        if (st.arms.back().mayHavePolled) {
+          starve("a budget reset after its exhausted arm has polled");
+        }
         st.arms.back().reset = true;
         for (Index i = armLoops.back(); i < st.loops.size(); i++) {
           st.loops[i].reset = true;

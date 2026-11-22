@@ -71,6 +71,20 @@
 ;; RUN: echo '(module (import "wasix_32v1" "__fbx_signal_poll" (func (result i32))) (memory 1) (type $t (func (param i32))) (table 1 funcref) (elem (i32.const 0) $walk) (func $walk (type $t) (param $n i32) (if (local.get $n) (then (call_indirect (type $t) (i32.sub (local.get $n) (i32.const 1)) (i32.const 0))))) (func (export "go") (param i32) (call $walk (local.get 0))))' > %t.ind.wat
 ;; RUN: wasm-opt %t.ind.wat --asyncify --pass-arg=asyncify-firebox-signal-polls -S -o - | filecheck %s --check-prefix=IND
 
+;; A function reachable only through a table initializer is address-taken too.
+;; RUN: echo '(module (type $ii (func (param i32) (result i32))) (import "wasix_32v1" "__fbx_signal_poll" (func (result i32))) (memory 1) (table $t 1 1 funcref (ref.func $fib)) (func $fib (type $ii) (param $n i32) (result i32) (if (result i32) (i32.lt_s (local.get $n) (i32.const 2)) (then (local.get $n)) (else (call_indirect $t (type $ii) (i32.sub (local.get $n) (i32.const 1)) (i32.const 0))))))' > %t.tinit.wat
+;; RUN: wasm-opt %t.tinit.wat --enable-reference-types --enable-gc --asyncify --pass-arg=asyncify-firebox-signal-polls -S -o - | filecheck %s --check-prefix=TINIT
+
+;; With polls, --extra-fuzz-command (which writes the module before its polls
+;; to the output path) is refused, and so is a run that would leave a source
+;; map beside an uncertified output.
+;; RUN: not wasm-opt %t.rec.wat --asyncify --pass-arg=asyncify-firebox-signal-polls --extra-fuzz-command=true -o %t.xf.out 2>&1 | filecheck %s --check-prefix=XFUZZ
+;; RUN: not test -e %t.xf.out
+;; RUN: not wasm-opt %t.dead.wat --asyncify --pass-arg=asyncify-firebox-signal-polls -O2 -g --output-source-map=%t.dead.map -o %t.dead2.out 2>&1 | filecheck %s --check-prefix=DEAD
+;; RUN: not test -e %t.dead.map
+;; RUN: wasm-opt %t.rec.wat --asyncify --pass-arg=asyncify-firebox-signal-polls -g --output-source-map=%t.rec.map -o %t.rec.out
+;; RUN: test -e %t.rec.map
+
 ;; The positive control: the WASIX import of the module's width and a loop.
 ;; RUN: echo '(module (import "wasix_64v1" "__fbx_signal_poll" (func (result i32))) (memory i64 1) (func (param i32) (loop $l (br_if $l (local.get 0)))))' > %t.ok64.wat
 ;; RUN: wasm-opt %t.ok64.wat --enable-memory64 --asyncify --pass-arg=asyncify-firebox-signal-polls -S -o - | filecheck %s --check-prefix=OK64
@@ -94,6 +108,10 @@
 ;; REC: (global.set $__fbx_asyncify_poll_budget
 ;; REC: (call $__fbx_signal_poll_asyncify)
 ;; REC: (call $fib
+;; TINIT: (func $fib
+;; TINIT: (call $__fbx_signal_poll_asyncify)
+;; TINIT: (call_indirect
+;; XFUZZ: --extra-fuzz-command writes the module before its polls to the output path
 ;; IND: (func $walk
 ;; IND: (call $__fbx_signal_poll_asyncify)
 ;; IND: (call_indirect

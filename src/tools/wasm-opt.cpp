@@ -20,6 +20,7 @@
 //
 
 #include <memory>
+#include <new>
 #include <optional>
 
 #include "execution-results.h"
@@ -394,6 +395,16 @@ For more on how to optimize effectively, see
   // below, so a refused invocation leaves nothing behind. The wrappers and the
   // extra-fuzz binary describe the module before optimization, so capture
   // them now and write them after the check.
+  // Firebox: with polls requested, everything the run writes stays staged
+  // until the written bytes are certified (below), and the extra fuzz command,
+  // which writes the unpolled input to the output path for a command to read,
+  // is refused.
+  bool fireboxPolls =
+    options.passOptions.arguments.contains("asyncify-firebox-signal-polls");
+  if (fireboxPolls && extraFuzzCommand.size() > 0) {
+    Fatal() << "asyncify-firebox-signal-polls: --extra-fuzz-command writes "
+               "the module before its polls to the output path";
+  }
   std::string specWrapper;
   if (emitSpecWrapper.size() > 0) {
     specWrapper = generateSpecWrapper(wasm);
@@ -511,23 +522,20 @@ For more on how to optimize effectively, see
   // Firebox: a requested rewindable poll is certified on the final module,
   // after every pass, not at insertion: a later pass can remove polled code.
   std::optional<FireboxPollCertificate> fireboxCertificate;
-  if (options.passOptions.arguments.contains("asyncify-firebox-signal-polls")) {
+  if (fireboxPolls) {
     fireboxCertificate = certifyFireboxSignalPolls(wasm);
+  } else {
+    OutputStaging::commit();
   }
 
-  OutputStaging::commit();
-
+  // Firebox: through Output, so they are staged while staging is active.
   if (emitSpecWrapper.size() > 0) {
-    std::ofstream outfile;
-    outfile.open(wasm::Path::to_path(emitSpecWrapper), std::ofstream::out);
+    Output outfile(emitSpecWrapper, Flags::Text);
     outfile << specWrapper;
-    outfile.close();
   }
   if (emitWasm2CWrapper.size() > 0) {
-    std::ofstream outfile;
-    outfile.open(wasm::Path::to_path(emitWasm2CWrapper), std::ofstream::out);
+    Output outfile(emitWasm2CWrapper, Flags::Text);
     outfile << wasm2cWrapper;
-    outfile.close();
   }
 
   std::string firstOutput;
@@ -563,6 +571,9 @@ For more on how to optimize effectively, see
       }
     }
 
+    if (fireboxPolls) {
+      OutputStaging::commit();
+    }
     flush_and_quick_exit(0);
     return 0;
   }
@@ -574,11 +585,15 @@ For more on how to optimize effectively, see
     writer.setBinary(emitBinary);
     writer.setDebugInfo(options.passOptions.debugInfo);
     // Firebox: writing runs Stack IR optimization, so the bytes written are
-    // certified again, before the output file is opened.
+    // certified again, before the output file is opened. Nothing reads the
+    // module after it is serialized, so it is released first: the peak is then
+    // the larger of the module and its re-read, not their sum.
     if (fireboxCertificate) {
       writer.setBinaryCheck([&](const std::vector<char>& bytes) {
-        certifyFireboxSignalPollBytes(
-          bytes, wasm.features, *fireboxCertificate);
+        auto features = wasm.features;
+        wasm.~Module();
+        new (&wasm) Module();
+        certifyFireboxSignalPollBytes(bytes, features, *fireboxCertificate);
       });
     }
     if (outputSourceMapFilename.size()) {
@@ -586,6 +601,9 @@ For more on how to optimize effectively, see
       writer.setSourceMapUrl(outputSourceMapUrl);
     }
     options.write(writer, wasm, options.extra["output"]);
+  }
+  if (fireboxPolls) {
+    OutputStaging::commit();
   }
 
   if (extraFuzzCommand.size() > 0) {

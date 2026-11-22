@@ -151,15 +151,12 @@ void ModuleWriter::writeBinary(
   if (emitModuleName) {
     writer.setEmitModuleName(true);
   }
-  std::unique_ptr<std::ofstream> sourceMapStream;
+  // Firebox: the source map opens through Output, so a tool that stages its
+  // outputs (OutputStaging) stages it too, and a refusal leaves none behind.
+  std::unique_ptr<Output> sourceMapStream;
   if (sourceMapFilename.size()) {
-    sourceMapStream = std::make_unique<std::ofstream>();
-    sourceMapStream->open(wasm::Path::to_path(sourceMapFilename));
-    if (!sourceMapStream->is_open()) {
-      Fatal() << "Failed opening sourcemap output file '" << sourceMapFilename
-              << "'";
-    }
-    writer.setSourceMap(sourceMapStream.get(), sourceMapUrl);
+    sourceMapStream = std::make_unique<Output>(sourceMapFilename, Flags::Text);
+    writer.setSourceMap(&sourceMapStream->getStream(), sourceMapUrl);
   }
   if (symbolMap.size() > 0) {
     writer.setSymbolMap(symbolMap);
@@ -167,19 +164,28 @@ void ModuleWriter::writeBinary(
   writer.write();
   emit(buffer);
   if (sourceMapStream) {
-    sourceMapStream->close();
+    sourceMapStream->getStream().flush();
+    sourceMapStream.reset();
   }
 }
 
 void ModuleWriter::writeBinary(Module& wasm, std::string filename) {
   BYN_TRACE("writing binary to " << filename << "\n");
-  writeBinary(wasm, [&](BufferWithRandomAccess& buffer) {
-    if (binaryCheck) {
-      binaryCheck(std::vector<char>(buffer.begin(), buffer.end()));
-    }
+  if (!binaryCheck) {
     Output output(filename, Flags::Binary);
-    buffer.writeTo(output);
+    writeBinary(wasm, output);
+    return;
+  }
+  // Firebox: the check runs once the binary writer and its buffer are gone,
+  // so it may release the module before it reads the bytes back; the bytes it
+  // checked are the bytes written.
+  std::vector<char> bytes;
+  writeBinary(wasm, [&](BufferWithRandomAccess& buffer) {
+    bytes.assign(buffer.begin(), buffer.end());
   });
+  binaryCheck(bytes);
+  Output output(filename, Flags::Binary);
+  output.getStream().write(bytes.data(), bytes.size());
 }
 
 void ModuleWriter::write(Module& wasm, Output& output) {

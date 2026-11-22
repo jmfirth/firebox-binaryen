@@ -122,7 +122,9 @@ public:
   void setEmitModuleName(bool set) { emitModuleName = set; }
   // Firebox: a check of the exact bytes a binary write to a named file will
   // write, run before that file is opened, so a check that refuses (with
-  // Fatal) leaves the file untouched.
+  // Fatal) leaves the file untouched. It runs after the module has been
+  // serialized, and nothing reads the module after it, so the check may
+  // release the module.
   void setBinaryCheck(std::function<void(const std::vector<char>&)> check) {
     binaryCheck = std::move(check);
   }
