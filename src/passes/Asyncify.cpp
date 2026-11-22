@@ -355,6 +355,7 @@
 #include "ir/module-utils.h"
 #include "ir/names.h"
 #include "ir/utils.h"
+#include "parser/wat-parser.h"
 #include "pass.h"
 #include "passes/pass-utils.h"
 #include "passes/passes.h"
@@ -2705,6 +2706,12 @@ struct FbxPollCertifier {
           starve("a budget decrement that a loop iteration repeats before its "
                  "test");
         }
+        // The header takes the loop's entry state, so a handler that has not
+        // ticked may not start another iteration (whose calls before the
+        // loop's tick it would otherwise pass).
+        if (st.landed && !unpaidLandings++) {
+          firstUnpaidLanding = function->name;
+        }
       } else {
         label.incoming.push_back(st);
         label.incoming.back().loops.resize(label.loop);
@@ -3300,6 +3307,11 @@ struct FbxPollCertifier {
         openTry(st);
         auto value = walk(tryy->body, st);
         FbxState thrown = closeTry();
+        // A catch destination entered from a call is a landing, like a catch
+        // body (wasm-opt translates to exnref before it certifies).
+        if (thrown.reachable && closedFromCall) {
+          thrown.landed = true;
+        }
         for (auto dest : tryy->catchDests) {
           branchTo(dest, thrown);
         }
@@ -3751,6 +3763,9 @@ FireboxPollCertificate certifyFireboxSignalPolls(Module& module) {
           provenance.throttle};
 }
 
+static void certifyFireboxWritten(Module& written,
+                                  const FireboxPollCertificate& certificate);
+
 void certifyFireboxSignalPollBytes(const std::vector<char>& bytes,
                                    FeatureSet features,
                                    const FireboxPollCertificate& certificate) {
@@ -3758,6 +3773,27 @@ void certifyFireboxSignalPollBytes(const std::vector<char>& bytes,
   written.features = features;
   WasmBinaryReader reader(written, features, bytes);
   reader.read();
+  certifyFireboxWritten(written, certificate);
+}
+
+void certifyFireboxSignalPollText(const std::string& text,
+                                  FeatureSet features,
+                                  const FireboxPollCertificate& certificate) {
+  Module written;
+  written.features = features;
+  if (auto parsed = WATParser::parseModule(written, text);
+      auto* err = parsed.getErr()) {
+    Fatal() << "asyncify-firebox-signal-polls: the written text does not "
+               "parse back: "
+            << err->msg;
+  }
+  certifyFireboxWritten(written, certificate);
+}
+
+// The module as written: the poll, the budget and the state are found by
+// their binary indexes, which text keeps too (imports first, then in order).
+static void certifyFireboxWritten(Module& written,
+                                  const FireboxPollCertificate& certificate) {
   auto functions = fireboxBinaryOrder(written.functions);
   auto globals = fireboxBinaryOrder(written.globals);
   if (certificate.poll >= functions.size() ||

@@ -54,6 +54,10 @@ FireboxPollCertificate certifyFireboxSignalPolls(Module& module);
 void certifyFireboxSignalPollBytes(const std::vector<char>& bytes,
                                    FeatureSet features,
                                    const FireboxPollCertificate& certificate);
+// Firebox: likewise for text output (-S): parse `text` back and certify it.
+void certifyFireboxSignalPollText(const std::string& text,
+                                  FeatureSet features,
+                                  const FireboxPollCertificate& certificate);
 Pass* createAvoidReinterpretsPass();
 Pass* createCoalesceLocalsPass();
 Pass* createCoalesceLocalsWithLearningPass();

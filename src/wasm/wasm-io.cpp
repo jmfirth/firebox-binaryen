@@ -133,8 +133,19 @@ void ModuleWriter::writeText(Module& wasm, Output& output) {
 
 void ModuleWriter::writeText(Module& wasm, std::string filename) {
   BYN_TRACE("writing text to " << filename << "\n");
+  if (!textCheck) {
+    Output output(filename, Flags::Text);
+    writeText(wasm, output);
+    return;
+  }
+  // Firebox: the check sees the exact text that is written.
+  std::stringstream printed;
+  printed << wasm;
+  std::string text = printed.str();
+  textCheck(text);
   Output output(filename, Flags::Text);
-  writeText(wasm, output);
+  output.getStream() << text;
+  output.close();
 }
 
 void ModuleWriter::writeBinary(Module& wasm, Output& output) {

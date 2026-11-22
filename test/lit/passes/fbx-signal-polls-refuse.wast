@@ -101,6 +101,10 @@
 ;; cycle: every catch body whose try contains a call ticks first.
 ;; RUN: echo '(module (import "wasix_32v1" "__fbx_signal_poll" (func (result i32))) (memory 1) (func $g) (func $k (try (do (call $g)) (catch_all (call $g) (rethrow 0)))) (func (export "go") (call $k)))' > %t.landx.wat
 ;; RUN: wasm-opt %t.landx.wat -all --asyncify --pass-arg=asyncify-firebox-signal-polls -S -o - | filecheck %s --check-prefix=LANDX
+;; The output is translated to exnref before it is certified; a try_table
+;; catch destination is a landing too, and the tick that leads it passes.
+;; RUN: echo '(module (import "wasix_32v1" "__fbx_signal_poll" (func (result i32))) (import "env" "g" (func $g)) (memory 1) (func $k (try (do (call $g)) (catch_all (call $g) (rethrow 0)))) (func (export "go") (call $k)))' > %t.landxr.wat
+;; RUN: wasm-opt %t.landxr.wat -all --asyncify --pass-arg=asyncify-firebox-signal-polls -O2 --emit-exnref -S -o - | filecheck %s --check-prefix=LANDXR
 
 ;; A non-nullable reference result has no zero for Asyncify to return or
 ;; stash while unwinding: refused, not an assertion.
@@ -185,6 +189,11 @@
 ;; LANDX: (call $__fbx_signal_poll_asyncify)
 ;; LANDX: (call $g)
 ;; LANDX-NEXT: (rethrow
+;; LANDXR: (try_table (catch_all_ref
+;; LANDXR: (call $g)
+;; LANDXR: (call $__fbx_signal_poll_asyncify)
+;; LANDXR: (call $g)
+;; LANDXR-NEXT: (throw_ref
 ;; NONDEF: Fatal: asyncify: a call returns a non-defaultable type ((ref func))
 ;; STATE: does not start Asyncify's state at 0
 ;; EXN: contains a try_table (exnref exception handling), which Asyncify cannot instrument

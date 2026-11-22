@@ -595,6 +595,15 @@ For more on how to optimize effectively, see
         new (&wasm) Module();
         certifyFireboxSignalPollBytes(bytes, features, *fireboxCertificate);
       });
+      // Text is printed from the module that was certified, with no Stack IR,
+      // but it is parsed back and certified too, so the claim covers every
+      // output form.
+      writer.setTextCheck([&](const std::string& text) {
+        auto features = wasm.features;
+        wasm.~Module();
+        new (&wasm) Module();
+        certifyFireboxSignalPollText(text, features, *fireboxCertificate);
+      });
     }
     if (outputSourceMapFilename.size()) {
       writer.setSourceMapFilename(outputSourceMapFilename);

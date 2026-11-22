@@ -100,6 +100,7 @@ class ModuleWriter : public ModuleIOBase {
   std::string sourceMapFilename;
   std::string sourceMapUrl;
   std::function<void(const std::vector<char>&)> binaryCheck;
+  std::function<void(const std::string&)> textCheck;
 
   void writeBinary(Module& wasm,
                    const std::function<void(BufferWithRandomAccess&)>& emit);
@@ -127,6 +128,11 @@ public:
   // release the module.
   void setBinaryCheck(std::function<void(const std::vector<char>&)> check) {
     binaryCheck = std::move(check);
+  }
+  // Firebox: likewise for a text write to a named file: a check of the exact
+  // text, run before the file is opened, after which nothing reads the module.
+  void setTextCheck(std::function<void(const std::string&)> check) {
+    textCheck = std::move(check);
   }
 
   // write text
