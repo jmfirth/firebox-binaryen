@@ -2211,37 +2211,38 @@ addFireboxSignalPolls(Module& module, Index memories, bool memoryIs64) {
       inserted = true;
     }
   }
-  // The return path. The entry throttle ticks as a recursion descends, but
-  // every frame also works after its calls return, so with no tick on the way
-  // back up, a stretch with no tick would grow with the recursion's depth.
-  // Every function that may lie on a call cycle therefore ticks again each
-  // time control comes back to it from a deeper frame, before it does more.
-  // The ways a frame can leave, and where that tick is:
-  //  - `return`, a `br`, `br_if`, `br_table` or `br_on_*` to the function's
-  //    label, or falling off the end of the body: a normal return. The frame
-  //    ticks after its last call: every `return` becomes a branch out of the
-  //    body, and the throttle follows it.
-  //  - `throw`, `rethrow`, `throw_ref`, a `delegate` to the caller, or a call
-  //    whose exception the frame does not catch (as with C++'s `throw;`,
-  //    which calls __cxa_rethrow): the frame does no more work, and each frame
-  //    the exception passes without a handler does none either. The work
-  //    resumes in the frame whose handler catches it, so every catch body
-  //    ticks first, before any call or any exit (after its `pop`).
-  //  - `suspend` or `switch` (or a call that suspends): the work resumes in a
-  //    resumer's handler block, which receives a continuation reference, and
-  //    Asyncify refuses a function that holds one (getByteSize).
-  //  - A trap: the stack ends, so no tick is owed.
-  //  - `return_call*`: refused (insertion and certifier).
-  // Every cycle passes such a function, so every turn of a returning or
-  // unwinding recursion ticks, and the work between two ticks no longer
-  // depends on the depth.
+  // The landings of an unwinding recursion. In every function, each catch
+  // body whose try contains a call (so the exception may come from a deeper
+  // frame) ticks first, after its `pop` (which must come first) is saved to a
+  // new local. An exception raised by the frame's own throw starts no deeper
+  // than this frame, so it is not a turn of a recursion.
+  auto mayCall = [&](Expression* expr) {
+    struct Scan : public PostWalker<Scan, UnifiedExpressionVisitor<Scan>> {
+      Module* module;
+      Name poll;
+      bool calls = false;
+      void visitExpression(Expression* curr) {
+        if (auto* call = curr->dynCast<Call>()) {
+          calls |= call->target != poll;
+        } else if (curr->is<CallIndirect>() || curr->is<CallRef>() ||
+                   ShallowEffectAnalyzer(PassOptions(), *module, curr).calls) {
+          calls = true;
+        }
+      }
+    } scan;
+    scan.module = &module;
+    scan.poll = poll;
+    scan.walk(expr);
+    return scan.calls;
+  };
   for (auto& function : module.functions) {
-    if (!function->body || !recursive.count(function->name)) {
+    if (!function->body) {
       continue;
     }
-    // The landings: each catch body ticks first, after its `pop` (which must
-    // come first) is saved to a new local.
     for (auto* tryy : FindAll<Try>(function->body).list) {
+      if (!mayCall(tryy->body)) {
+        continue;
+      }
       for (auto*& catchBody : tryy->catchBodies) {
         Builder builder(module);
         std::vector<Expression*> list;
@@ -2263,6 +2264,37 @@ addFireboxSignalPolls(Module& module, Index memories, bool memoryIs64) {
         list.push_back(catchBody);
         catchBody = builder.makeBlock(list, catchBody->type);
       }
+    }
+  }
+  // The return path. The entry throttle ticks as a recursion descends, but
+  // every frame also works after its calls return, so with no tick on the way
+  // back up, a stretch with no tick would grow with the recursion's depth.
+  // Every function that may lie on a call cycle therefore ticks again each
+  // time control comes back to it from a deeper frame, before it does more.
+  // The ways a frame can leave, and where that tick is:
+  //  - `return`, a `br`, `br_if`, `br_table` or `br_on_*` to the function's
+  //    label, or falling off the end of the body: a normal return. The frame
+  //    ticks after its last call: every `return` becomes a branch out of the
+  //    body, and the throttle follows it.
+  //  - `throw`, `rethrow`, `throw_ref`, a `delegate` to the caller, or a call
+  //    whose exception the frame does not catch (as with C++'s `throw;`,
+  //    which calls __cxa_rethrow): the frame does no more work, and each frame
+  //    the exception passes without a handler does none either. The work
+  //    resumes in the frame whose handler catches it, which need not lie on
+  //    a cycle itself (f -> indirect h -> k -> f, with the handler in k), so
+  //    in every function a catch body whose try contains a call ticks first,
+  //    before any call or any exit (after its `pop`); see below.
+  //  - `suspend` or `switch` (or a call that suspends): the work resumes in a
+  //    resumer's handler block, which receives a continuation reference, and
+  //    Asyncify refuses a function that holds one (getByteSize).
+  //  - A trap: the stack ends, so no tick is owed.
+  //  - `return_call*`: refused (insertion and certifier).
+  // Every cycle passes such a function, so every turn of a returning or
+  // unwinding recursion ticks, and the work between two ticks no longer
+  // depends on the depth.
+  for (auto& function : module.functions) {
+    if (!function->body || !recursive.count(function->name)) {
+      continue;
     }
     Name exit = LabelUtils::LabelManager(function.get()).getUnique("fbx_exit");
     struct Returns : PostWalker<Returns> {
@@ -2326,20 +2358,21 @@ namespace {
 // makes at most fireboxCallBound calls before it ticks. A recursion also works
 // on its way back up, so a function on a cycle (an entry, or one in a component
 // of direct calls with a cycle, from fireboxCertifierComponents) must tick
-// after its last call on every path to its return, and a handler it enters
-// after a call (a catch body, or a resumer's handler block) must tick before
-// it calls or leaves the frame, so unwinding a recursion ticks once per frame
-// that handles the exception. The throttle polls at
-// least once every `throttle` iterations only if nothing else refills the
-// budget, so the certifier also proves, for the whole module, that the budget
-// is written only by decrements and by a reset to `throttle`. A reset is
-// reached only inside an exhausted arm (the arm of a `budget <= 0` test), at
-// most once and before the arm's poll, every path out of such an arm (by an
-// exception too) has reset and polled, and a loop inside the arm polls in every
-// iteration that resets. So every refill is followed by a poll. The budget is
-// an i32 that a decrement wraps, so each decrement is tested before any other
-// decrement, call, throw, loop iteration or return; the budget then stays
-// within [1 - 2 * throttle, throttle], and never wraps.
+// after its last call on every path to its return. In every function, a
+// handler entered from a call (a catch body, or a resumer's handler block)
+// must tick before it calls, so unwinding a recursion ticks once per frame
+// whose handler calls, on the cycle or not. (A handler that leaves without a
+// call does straight-line work, like the unwind through the frame itself.) The
+// throttle polls at least once every `throttle` iterations only if nothing else
+// refills the budget, so the certifier also proves, for the whole module, that
+// the budget is written only by decrements and by a reset to `throttle`. A
+// reset is reached only inside an exhausted arm (the arm of a `budget <= 0`
+// test), at most once and before the arm's poll, every path out of such an arm
+// (by an exception too) has reset and polled, and a loop inside the arm polls
+// in every iteration that resets. So every refill is followed by a poll. The
+// budget is an i32 that a decrement wraps, so each decrement is tested before
+// any other decrement, call, throw, loop iteration or return; the budget then
+// stays within [1 - 2 * throttle, throttle], and never wraps.
 //
 // The analysis is a must-dataflow over the structured control flow, so a poll
 // counts only on the paths that execute it. Anything it cannot place in one of
@@ -2394,11 +2427,12 @@ struct FbxState {
   // A call (other than the poll) was made, and the budget has not been
   // decremented or polled since (may).
   bool called = false;
-  // In a function that must tick after its last call: a handler (a catch
-  // body, or a resumer's handler block) began, entered after a call that may
-  // have thrown or suspended from a deeper frame, and the budget has not been
-  // decremented or polled since (may). Work the frames of an unwinding
-  // recursion do in their handlers would otherwise grow with its depth.
+  // A handler (a catch body, or a resumer's handler block) began, entered
+  // from a call that may have thrown or suspended from a deeper frame, and
+  // the budget has not been decremented or polled since (may). In any
+  // function, on a cycle or not: the frame whose handler does an unwinding
+  // recursion's work need not lie on the cycle (f -> indirect h -> k -> f,
+  // with the handler in k). That work would otherwise grow with its depth.
   bool landed = false;
   std::unordered_map<Index, FbxValue> locals;
   std::vector<FbxLoopFacts> loops; // one per open certified loop
@@ -2488,7 +2522,11 @@ struct FbxPollCertifier {
     Index loops;
     Index arms;
     FbxState thrown;
+    // Some point that may throw into it is a call (not the frame's own throw).
+    bool fromCall = false;
   };
+  // Of the try closeTry closed last.
+  bool closedFromCall = false;
   std::vector<ThrowSink> throwSinks;
 
   // Counts the points where the budget may change (a write, a call), so an
@@ -2501,12 +2539,7 @@ struct FbxPollCertifier {
   Name firstUnpaidFunction;
   Index unpaidLandings = 0;
   Name firstUnpaidLanding;
-  // A handler that leaves the frame (by a return or a throw) before a tick.
-  void leaveFrame(const FbxState& st) {
-    if (st.reachable && st.landed && !unpaidLandings++) {
-      firstUnpaidLanding = function->name;
-    }
-  }
+
   // The component of each defined function in the graph of direct calls, and
   // whether that component has a cycle (fireboxCertifierComponents).
   std::unordered_map<Name, Index> component;
@@ -2625,7 +2658,6 @@ struct FbxPollCertifier {
     if (st.reachable && st.called && returnChecked && !unpaidReturns++) {
       firstUnpaidFunction = function->name;
     }
-    leaveFrame(st);
   }
 
   // A branch to the label at `depth` leaves every arm that began with more
@@ -2712,6 +2744,7 @@ struct FbxPollCertifier {
       // An exception from a call reaches the handler after that call.
       thrown.called |= isCall;
       sink.thrown.meet(thrown);
+      sink.fromCall |= isCall;
     }
   }
 
@@ -2725,6 +2758,7 @@ struct FbxPollCertifier {
   // may throw. With no such point a handler is unreachable.
   FbxState closeTry() {
     auto thrown = std::move(throwSinks.back().thrown);
+    closedFromCall = throwSinks.back().fromCall;
     throwSinks.pop_back();
     return thrown;
   }
@@ -3155,7 +3189,6 @@ struct FbxPollCertifier {
       case Expression::RethrowId:
         walkChildren(curr, st);
         if (!curr->is<Unreachable>() && !curr->is<Return>()) {
-          leaveFrame(st);
           mayThrow(st);
         }
         if (curr->is<Return>()) {
@@ -3249,11 +3282,12 @@ struct FbxPollCertifier {
         openTry(st);
         walk(tryy->body, st);
         FbxState thrown = closeTry();
+        bool fromCall = closedFromCall;
         for (auto* catchBody : tryy->catchBodies) {
           FbxState caught = thrown;
-          // A handler entered after a call: the exception may have come from
+          // A handler entered from a call: the exception may have come from
           // a deeper frame, so the unwinding recursion works here.
-          if (caught.reachable && returnChecked && caught.called) {
+          if (caught.reachable && fromCall) {
             caught.landed = true;
           }
           walk(catchBody, caught);
@@ -3290,7 +3324,7 @@ struct FbxPollCertifier {
           // resumed suspended, so after a call, and its handler block is a
           // landing like a catch body.
           FbxState suspended = st;
-          if (suspended.reachable && returnChecked) {
+          if (suspended.reachable) {
             suspended.landed = true;
           }
           BranchUtils::operateOnScopeNameUses(
@@ -3644,10 +3678,9 @@ void certifyFireboxModule(Module& module,
   if (certifier.unpaidLandings) {
     Fatal() << "asyncify-firebox-signal-polls: the " << where << " has "
             << certifier.unpaidLandings
-            << " call(s) or exit(s) in a handler of a function that may lie "
-               "on a call cycle, entered after a call and before a tick, so "
-               "the work an unwinding recursion does with no tick would grow "
-               "with its depth (the first in function "
+            << " call(s) in a handler entered from a call and before a tick, "
+               "so the work an unwinding recursion does with no tick would "
+               "grow with its depth (the first in function "
             << certifier.firstUnpaidLanding << ")";
   }
   if (certifier.unpaidReturns) {

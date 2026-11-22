@@ -97,6 +97,11 @@
 ;; RUN: wasm-opt %t.land.wat -all --asyncify --pass-arg=asyncify-firebox-signal-polls -S -o - | filecheck %s --check-prefix=LAND
 ;; RUN: wasm-opt %t.land.wat -all --asyncify --pass-arg=asyncify-firebox-signal-polls -O2 -o %t.land.out
 
+;; The handler that does an unwinding recursion's work need not lie on a
+;; cycle: every catch body whose try contains a call ticks first.
+;; RUN: echo '(module (import "wasix_32v1" "__fbx_signal_poll" (func (result i32))) (memory 1) (func $g) (func $k (try (do (call $g)) (catch_all (call $g) (rethrow 0)))) (func (export "go") (call $k)))' > %t.landx.wat
+;; RUN: wasm-opt %t.landx.wat -all --asyncify --pass-arg=asyncify-firebox-signal-polls -S -o - | filecheck %s --check-prefix=LANDX
+
 ;; A non-nullable reference result has no zero for Asyncify to return or
 ;; stash while unwinding: refused, not an assertion.
 ;; RUN: echo '(module (import "wasix_32v1" "__fbx_signal_poll" (func (result i32))) (memory 1) (elem declare func $g) (func $g (export "g") (param $n i32) (result (ref func)) (if (local.get $n) (then (drop (call $g (i32.sub (local.get $n) (i32.const 1)))))) (ref.func $g)))' > %t.nondef.wat
@@ -175,6 +180,11 @@
 ;; LAND: (call $__fbx_signal_poll_asyncify)
 ;; LAND: (call $g)
 ;; LAND-NEXT: (rethrow
+;; LANDX: (func $k
+;; LANDX: (catch_all
+;; LANDX: (call $__fbx_signal_poll_asyncify)
+;; LANDX: (call $g)
+;; LANDX-NEXT: (rethrow
 ;; NONDEF: Fatal: asyncify: a call returns a non-defaultable type ((ref func))
 ;; STATE: does not start Asyncify's state at 0
 ;; EXN: contains a try_table (exnref exception handling), which Asyncify cannot instrument
