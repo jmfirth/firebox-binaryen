@@ -348,12 +348,14 @@
 #include "ir/effects.h"
 #include "ir/eh-utils.h"
 #include "ir/find_all.h"
+#include "ir/iteration.h"
 #include "ir/label-utils.h"
 #include "ir/linear-execution.h"
 #include "ir/literal-utils.h"
 #include "ir/memory-utils.h"
 #include "ir/module-utils.h"
 #include "ir/names.h"
+#include "ir/parents.h"
 #include "ir/utils.h"
 #include "parser/wat-parser.h"
 #include "pass.h"
@@ -3574,6 +3576,304 @@ void fireboxCertifierComponents(Module& module,
   }
 }
 
+// Firebox: certify the two properties the catch-body fix relies on, on the
+// module as it is written, since a later pass can undo either one (an inliner
+// can move a rewindable poll back into a catch body; -tnh removes every
+// `unreachable`). Asyncify instruments nothing in a catch body, so an unwind
+// that starts there must trap. Code is in a handler when it lies in a legacy
+// catch body, at any depth (a try body nested in one included), or, once the
+// module is exnref, after the block a `try_table` catch branches to, up to
+// the end of the block that contains it (TranslateToExnref's shape: the
+// handler follows the catch's block, and the try's continuation follows that
+// enclosing block). In a handler:
+//  - no call to the rewindable poll: its signal dispatch is replayable, and
+//    an unwind from it could not complete;
+//  - every call that may change Asyncify's state (to an import, through a
+//    table or a reference, or to a function that may, transitively) is
+//    followed, as the next thing executed, by `if (state) unreachable`, so an
+//    unwind from it traps.
+// The handler extent of an exnref module is exact for TranslateToExnref's
+// output, which wasm-opt writes last; a pass that merged blocks after it
+// could only widen the extent, which refuses more, not less.
+static void fireboxCertifyCatchBodies(Module& module,
+                                      Name poll,
+                                      Name stateName,
+                                      const char* where) {
+  // The functions that may change the state.
+  std::unordered_set<Name> changes;
+  for (auto& function : module.functions) {
+    if (function->imported()) {
+      changes.insert(function->name);
+    }
+  }
+  std::unordered_map<Name, std::vector<Name>> callers;
+  std::vector<Name> work;
+  for (auto& function : module.functions) {
+    if (function->imported()) {
+      continue;
+    }
+    bool direct = false;
+    for (auto* call : FindAll<Call>(function->body).list) {
+      callers[call->target].push_back(function->name);
+    }
+    if (!FindAll<CallIndirect>(function->body).list.empty() ||
+        !FindAll<CallRef>(function->body).list.empty()) {
+      direct = true;
+    }
+    for (auto* set : FindAll<GlobalSet>(function->body).list) {
+      direct |= set->name == stateName;
+    }
+    if (direct && changes.insert(function->name).second) {
+      work.push_back(function->name);
+    }
+  }
+  for (auto& function : module.functions) {
+    if (function->imported()) {
+      work.push_back(function->name);
+    }
+  }
+  while (!work.empty()) {
+    auto name = work.back();
+    work.pop_back();
+    for (auto caller : callers[name]) {
+      if (changes.insert(caller).second) {
+        work.push_back(caller);
+      }
+    }
+  }
+  auto isState = [&](Expression* e) {
+    auto* get = e->dynCast<GlobalGet>();
+    return get && get->name == stateName;
+  };
+  auto isZero = [](Expression* e) {
+    auto* c = e->dynCast<Const>();
+    return c && c->value.type == Type::i32 && c->value.geti32() == 0;
+  };
+  auto isBackstop = [&](Expression* e) {
+    auto* iff = e->dynCast<If>();
+    if (!iff || iff->ifFalse) {
+      return false;
+    }
+    auto* arm = iff->ifTrue;
+    while (auto* block = arm->dynCast<Block>()) {
+      if (block->list.size() != 1) {
+        return false;
+      }
+      arm = block->list[0];
+    }
+    if (!arm->is<Unreachable>()) {
+      return false;
+    }
+    auto* cond = iff->condition;
+    if (isState(cond)) {
+      return true;
+    }
+    if (auto* binary = cond->dynCast<Binary>()) {
+      return binary->op == NeInt32 &&
+             ((isState(binary->left) && isZero(binary->right)) ||
+              (isZero(binary->left) && isState(binary->right)));
+    }
+    if (auto* outer = cond->dynCast<Unary>()) {
+      if (auto* inner = outer->value->dynCast<Unary>()) {
+        return outer->op == EqZInt32 && inner->op == EqZInt32 &&
+               isState(inner->value);
+      }
+    }
+    return false;
+  };
+  Index rewindable = 0, unchecked = 0, unlocated = 0;
+  Name firstRewindable, firstUnchecked, firstUnlocated, firstUncheckedTarget;
+  for (auto& function : module.functions) {
+    if (function->imported()) {
+      continue;
+    }
+    // The roots of the handler code in this function.
+    std::unordered_set<Expression*> roots;
+    for (auto* tryy : FindAll<Try>(function->body).list) {
+      for (auto* body : tryy->catchBodies) {
+        roots.insert(body);
+      }
+    }
+    auto tables = FindAll<TryTable>(function->body).list;
+    if (!tables.empty()) {
+      std::unordered_map<Name, Expression*> blocks;
+      for (auto* block : FindAll<Block>(function->body).list) {
+        if (block->name.is()) {
+          blocks[block->name] = block;
+        }
+      }
+      Parents parents(function->body);
+      for (auto* table : tables) {
+        for (auto dest : table->catchDests) {
+          auto it = blocks.find(dest);
+          if (it == blocks.end()) {
+            if (!unlocated++) {
+              firstUnlocated = function->name;
+            }
+            continue;
+          }
+          Expression* child = it->second;
+          Expression* parent = parents.getParent(child);
+          while (parent && !parent->is<Block>()) {
+            if (parent->is<Loop>() || parent->is<If>() || parent->is<Try>() ||
+                parent->is<TryTable>()) {
+              break;
+            }
+            child = parent;
+            parent = parents.getParent(child);
+          }
+          if (!parent) {
+            continue; // the handler is the function's return
+          }
+          auto* block = parent->dynCast<Block>();
+          if (!block) {
+            if (!unlocated++) {
+              firstUnlocated = function->name;
+            }
+            continue;
+          }
+          bool after = false;
+          for (auto* item : block->list) {
+            if (after) {
+              roots.insert(item);
+            }
+            after |= item == child;
+          }
+        }
+      }
+    }
+    if (roots.empty()) {
+      continue;
+    }
+    struct Scan : public ExpressionStackWalker<Scan> {
+      std::unordered_set<Expression*>* roots;
+      std::function<void(Expression*, Name)> onCall;
+      std::function<bool(Expression*)> checked;
+      bool inRoot() const {
+        for (auto* e : expressionStack) {
+          if (roots->count(e)) {
+            return true;
+          }
+        }
+        return false;
+      }
+      void visitCall(Call* curr) {
+        if (inRoot()) {
+          onCall(curr, curr->target);
+        }
+      }
+      void visitCallIndirect(CallIndirect* curr) {
+        if (inRoot()) {
+          onCall(curr, Name());
+        }
+      }
+      void visitCallRef(CallRef* curr) {
+        if (inRoot()) {
+          onCall(curr, Name());
+        }
+      }
+    } scan;
+    scan.roots = &roots;
+    // Whether the first thing executed after `call` returns is the check:
+    // control leaves the call through only a `local.set`, `local.tee` or
+    // `drop` of its value and the ends of enclosing structures, and then the
+    // next thing it enters (through the starts of blocks and loops) is
+    // `if (state) unreachable`. (Writing can leave the call's value on the
+    // stack across the check, as an operand that the check precedes.)
+    auto startsWithCheck = [&](Expression* e) {
+      while (true) {
+        if (auto* block = e->dynCast<Block>()) {
+          if (block->list.empty()) {
+            return false;
+          }
+          e = block->list[0];
+        } else if (auto* loop = e->dynCast<Loop>()) {
+          e = loop->body;
+        } else {
+          return isBackstop(e);
+        }
+      }
+    };
+    scan.checked = [&](Expression* call) {
+      auto& stack = scan.expressionStack;
+      Index i = stack.size() - 1;
+      assert(stack[i] == call);
+      while (i > 0) {
+        auto* parent = stack[i - 1];
+        auto* child = stack[i];
+        ChildIterator children(parent);
+        Index n = children.getNumChildren(), k = 0;
+        while (k < n && children.getChild(k) != child) {
+          k++;
+        }
+        if (k == n) {
+          return false;
+        }
+        if (parent->is<Block>()) {
+          if (k + 1 < n) {
+            return startsWithCheck(children.getChild(k + 1));
+          }
+        } else if (parent->is<If>()) {
+          if (k == 0) {
+            return false; // the condition: the If acts on it next
+          }
+        } else if (!parent->is<Loop>() && !parent->is<Try>() &&
+                   !parent->is<TryTable>() && !parent->is<LocalSet>() &&
+                   !parent->is<Drop>()) {
+          // An operation on its operands: the next operand runs next, or,
+          // after the last, the operation acts on the value before any check.
+          if (k + 1 < n) {
+            return startsWithCheck(children.getChild(k + 1));
+          }
+          return false;
+        }
+        i--;
+      }
+      return false;
+    };
+    scan.onCall = [&](Expression* call, Name target) {
+      if (target == poll) {
+        if (!rewindable++) {
+          firstRewindable = function->name;
+        }
+        return;
+      }
+      if (target.is() && !changes.count(target)) {
+        return;
+      }
+      if (!scan.checked(call) && !unchecked++) {
+        firstUnchecked = function->name;
+        firstUncheckedTarget = target.is() ? target : Name("(indirect)");
+      }
+    };
+    scan.walk(function->body);
+  }
+  if (unlocated) {
+    Fatal() << "asyncify-firebox-signal-polls: the " << where << " has "
+            << unlocated
+            << " try_table catch(es) whose handler could not be located (the "
+               "first in function "
+            << firstUnlocated << ")";
+  }
+  if (rewindable) {
+    Fatal() << "asyncify-firebox-signal-polls: the " << where << " has "
+            << rewindable
+            << " call(s) to the rewindable poll in a catch body or exception "
+               "handler, which Asyncify cannot unwind from (the first in "
+               "function "
+            << firstRewindable << ")";
+  }
+  if (unchecked) {
+    Fatal() << "asyncify-firebox-signal-polls: the " << where << " has "
+            << unchecked
+            << " call(s) in a catch body or exception handler that may "
+               "change Asyncify's state with no trap after them if it does, "
+               "so an unwind from one would run the rest of the handler "
+               "twice (the first in function "
+            << firstUnchecked << ", a call to " << firstUncheckedTarget << ")";
+  }
+}
+
 // Firebox: certify the calls, from what the dataflow recorded of each
 // function's unticked calls (those some path from the function's entry reaches
 // without polling or both decrementing and testing the budget). This is
@@ -3790,6 +4090,7 @@ void certifyFireboxModule(Module& module,
             << certifier.firstUnpaidFunction << ")";
   }
   fireboxCertifyCalls(module, certifier.untickedCalls, where);
+  fireboxCertifyCatchBodies(module, poll, stateName, where);
 }
 
 // The binary index of each function and global: imports first, then the

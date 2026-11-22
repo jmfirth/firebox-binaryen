@@ -121,6 +121,15 @@
 ;; RUN: echo '(module (import "wasix_32v1" "__fbx_signal_poll" (func $hp (result i32))) (import "env" "io" (func $io)) (memory 1) (func $g) (func $k (export "k") (param $n i32) (try (do (loop $l (call $g) (br_if $l (local.get $n)))) (catch_all (loop $m (br_if $m (local.get $n))) (try (do (call $io)) (catch_all)) (call $g)))))' > %t.cbody.wat
 ;; RUN: wasm-opt %t.cbody.wat -all --asyncify --pass-arg=asyncify-firebox-signal-polls -S -o - | filecheck %s --check-prefix=CBODY
 ;; RUN: wasm-opt %t.cbody.wat -all --asyncify --pass-arg=asyncify-firebox-signal-polls -O2 --emit-exnref -o %t.cbody.out
+;; The final module is certified for both: a pass that moves the rewindable
+;; poll back into a catch body (here, inlining a function with a loop into
+;; one) is refused, and so is -tnh, which would delete every trap.
+;; RUN: echo '(module (import "wasix_32v1" "__fbx_signal_poll" (func (result i32))) (import "env" "mark" (func $mark (param i32))) (memory 1) (export "memory" (memory 0)) (tag $t) (func $thr (throw $t)) (func $burn (export "burn") (param $n i32) (loop $l (local.set $n (i32.sub (local.get $n) (i32.const 1))) (br_if $l (local.get $n)))) (func $g (param $n i32) (loop $l (local.set $n (i32.sub (local.get $n) (i32.const 1))) (br_if $l (local.get $n)))) (func $f (export "f") (try (do (call $thr)) (catch_all (call $g (i32.const 3)) (call $mark (i32.const 1))))))' > %t.inl.wat
+;; RUN: not wasm-opt %t.inl.wat --enable-exception-handling --asyncify --pass-arg=asyncify-firebox-signal-polls --inline-functions-with-loops --flexible-inline-max-function-size=100000 --inlining -o %t.inl.out 2>&1 | filecheck %s --check-prefix=INLPOLL
+;; RUN: not test -e %t.inl.out
+;; RUN: wasm-opt %t.inl.wat --enable-exception-handling --asyncify --pass-arg=asyncify-firebox-signal-polls -O3 -o %t.inl3.out
+;; RUN: not wasm-opt %t.inl.wat --enable-exception-handling --asyncify --pass-arg=asyncify-firebox-signal-polls -O2 -tnh -o %t.tnh.out 2>&1 | filecheck %s --check-prefix=TNH
+;; RUN: not test -e %t.tnh.out
 
 ;; A non-nullable reference result has no zero for Asyncify to return or
 ;; stash while unwinding: refused, not an assertion.
@@ -220,6 +229,8 @@
 ;; LANDXR: (call $g)
 ;; LANDXR: (unreachable)
 ;; LANDXR: (throw_ref
+;; INLPOLL: the output has 1 call(s) to the rewindable poll in a catch body or exception handler
+;; TNH: --traps-never-happen would remove the trap after each call in a catch body
 ;; CBODY: (func $k
 ;; CBODY: (try
 ;; CBODY: (loop $l

@@ -405,6 +405,13 @@ For more on how to optimize effectively, see
     Fatal() << "asyncify-firebox-signal-polls: --extra-fuzz-command writes "
                "the module before its polls to the output path";
   }
+  // Firebox: traps-never-happen lets the optimizer delete the trap that
+  // follows every call in a catch body, which is what makes an unwind from one
+  // fail loudly instead of running the rest of the handler twice.
+  if (fireboxPolls && options.passOptions.trapsNeverHappen) {
+    Fatal() << "asyncify-firebox-signal-polls: --traps-never-happen would "
+               "remove the trap after each call in a catch body";
+  }
   if (fireboxPolls) {
     armFireboxSignalPollCertifier();
   }
