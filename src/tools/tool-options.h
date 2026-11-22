@@ -39,7 +39,7 @@ struct ToolOptions : public Options {
   constexpr static const char* ToolOptionsCategory = "Tool options";
 
   ToolOptions(const std::string& command, const std::string& description)
-    : Options(command, description) {
+    : Options(command, description), toolCommand(command) {
     (*this)
       .add("--mvp-features",
            "-mvp",
@@ -279,6 +279,13 @@ struct ToolOptions : public Options {
     // Firebox #Q9M: a key given twice with different values would silently
     // keep only the last one, and nothing could tell that the first was
     // discarded.
+    // Firebox: only wasm-opt certifies a module with polls before writing it;
+    // another tool would ignore the request or write the module unchecked.
+    if (key == "asyncify-firebox-signal-polls" && toolCommand != "wasm-opt") {
+      Fatal() << "--pass-arg=asyncify-firebox-signal-polls: " << toolCommand
+              << " does not certify the polls in the module it writes; insert "
+                 "them with wasm-opt";
+    }
     auto existing = passOptions.arguments.find(key);
     if (existing != passOptions.arguments.end() && existing->second != value) {
       Fatal() << "--pass-arg=" << key << " was given twice with different "
@@ -291,6 +298,7 @@ struct ToolOptions : public Options {
   virtual ~ToolOptions() = default;
 
 private:
+  std::string toolCommand;
   FeatureSet enabledFeatures = FeatureSet::Default;
   FeatureSet disabledFeatures = FeatureSet::None;
 };

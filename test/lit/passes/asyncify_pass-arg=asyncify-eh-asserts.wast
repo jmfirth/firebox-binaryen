@@ -431,6 +431,15 @@
   ;; CHECK-NEXT:           (try
   ;; CHECK-NEXT:            (do
   ;; CHECK-NEXT:             (call $fn1)
+  ;; CHECK-NEXT:             (if
+  ;; CHECK-NEXT:              (i32.ne
+  ;; CHECK-NEXT:               (global.get $__asyncify_state)
+  ;; CHECK-NEXT:               (i32.const 0)
+  ;; CHECK-NEXT:              )
+  ;; CHECK-NEXT:              (then
+  ;; CHECK-NEXT:               (unreachable)
+  ;; CHECK-NEXT:              )
+  ;; CHECK-NEXT:             )
   ;; CHECK-NEXT:            )
   ;; CHECK-NEXT:            (catch_all
   ;; CHECK-NEXT:             (call $fn3)
@@ -468,6 +477,15 @@
   ;; CHECK-NEXT:           (try
   ;; CHECK-NEXT:            (do
   ;; CHECK-NEXT:             (call $fn1)
+  ;; CHECK-NEXT:             (if
+  ;; CHECK-NEXT:              (i32.ne
+  ;; CHECK-NEXT:               (global.get $__asyncify_state)
+  ;; CHECK-NEXT:               (i32.const 0)
+  ;; CHECK-NEXT:              )
+  ;; CHECK-NEXT:              (then
+  ;; CHECK-NEXT:               (unreachable)
+  ;; CHECK-NEXT:              )
+  ;; CHECK-NEXT:             )
   ;; CHECK-NEXT:            )
   ;; CHECK-NEXT:            (catch_all
   ;; CHECK-NEXT:             (block
@@ -540,6 +558,15 @@
   ;; CHECK-NEXT:            (try
   ;; CHECK-NEXT:             (do
   ;; CHECK-NEXT:              (call $fn1)
+  ;; CHECK-NEXT:              (if
+  ;; CHECK-NEXT:               (i32.ne
+  ;; CHECK-NEXT:                (global.get $__asyncify_state)
+  ;; CHECK-NEXT:                (i32.const 0)
+  ;; CHECK-NEXT:               )
+  ;; CHECK-NEXT:               (then
+  ;; CHECK-NEXT:                (unreachable)
+  ;; CHECK-NEXT:               )
+  ;; CHECK-NEXT:              )
   ;; CHECK-NEXT:             )
   ;; CHECK-NEXT:             (catch_all
   ;; CHECK-NEXT:              (local.set $12
@@ -607,6 +634,15 @@
   ;; CHECK-NEXT:           (try
   ;; CHECK-NEXT:            (do
   ;; CHECK-NEXT:             (call $fn1)
+  ;; CHECK-NEXT:             (if
+  ;; CHECK-NEXT:              (i32.ne
+  ;; CHECK-NEXT:               (global.get $__asyncify_state)
+  ;; CHECK-NEXT:               (i32.const 0)
+  ;; CHECK-NEXT:              )
+  ;; CHECK-NEXT:              (then
+  ;; CHECK-NEXT:               (unreachable)
+  ;; CHECK-NEXT:              )
+  ;; CHECK-NEXT:             )
   ;; CHECK-NEXT:            )
   ;; CHECK-NEXT:            (catch_all
   ;; CHECK-NEXT:             (call $fn2)

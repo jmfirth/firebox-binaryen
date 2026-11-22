@@ -365,6 +365,7 @@
 #include "wasm-builder.h"
 #include "wasm.h"
 
+#include <atomic>
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
@@ -1409,18 +1410,19 @@ struct AsyncifyUnwindWalker
     if (curr->isReturn) {
       return;
     }
-    // Go up the stack and see if we are in a Catch.
+    // Go up the stack and see if we are in a Catch. Firebox: at any depth; a
+    // try body is safe only when no catch body encloses its try, since
+    // Asyncify instruments nothing in a catch body (a try nested in one
+    // included).
     Index i = expressionStack.size() - 1;
     while (i > 0) {
       auto* expr = expressionStack[i];
       if (Try* aTry = expr->template dynCast<Try>()) {
-        // check if curr is inside body of aTry (which is safe),
-        // otherwise do replace a call
         assert(i + 1 < expressionStack.size());
         if (expressionStack[i + 1] != aTry->body) {
           replaceCallWithCheck(curr);
+          break;
         }
-        break;
       }
       i--;
     }
@@ -2070,11 +2072,24 @@ static Name fireboxPollNamespace(Index memories, bool is64) {
   return is64 ? Name("wasix_64v1") : Name("wasix_32v1");
 }
 
+static std::atomic<bool> fireboxCertifierArmed{false};
+
+void armFireboxSignalPollCertifier() { fireboxCertifierArmed = true; }
+
 static void
 addFireboxSignalPolls(Module& module, Index memories, bool memoryIs64) {
   constexpr int throttle = 1024;
+  // Only wasm-opt certifies its output; any other tool (wasm-metadce,
+  // wasm2js, wasm-split, a library caller) would write the module unchecked.
+  if (!fireboxCertifierArmed) {
+    Fatal() << "asyncify-firebox-signal-polls: this tool does not certify "
+               "the module it writes; insert polls with wasm-opt";
+  }
   Name expected = fireboxPollNamespace(memories, memoryIs64);
   Name importModule;
+  // The host poll the module already imports: it delivers signals but is not
+  // a rewind site (the host never replays a dispatch there).
+  Name hostPoll;
   for (const auto& function : module.functions) {
     if (function->imported() &&
         function->base == "__fbx_signal_poll_asyncify") {
@@ -2112,6 +2127,7 @@ addFireboxSignalPolls(Module& module, Index memories, bool memoryIs64) {
         function->module == expected &&
         function->getSig() == Signature(Type::none, Type::i32)) {
       importModule = function->module;
+      hostPoll = function->name;
       break;
     }
   }
@@ -2215,24 +2231,30 @@ addFireboxSignalPolls(Module& module, Index memories, bool memoryIs64) {
   // The landings of an unwinding recursion. In every function, each catch
   // body whose try contains a call (so the exception may come from a deeper
   // frame) ticks first, after its `pop` (which must come first) is saved to a
-  // new local. An exception raised by the frame's own throw starts no deeper
-  // than this frame, so it is not a turn of a recursion.
+  // new local, polling the host poll (see below). An exception raised by the
+  // frame's own throw starts no deeper than this frame, so it is not a turn of
+  // a recursion.
   auto mayCall = [&](Expression* expr) {
     struct Scan : public PostWalker<Scan, UnifiedExpressionVisitor<Scan>> {
       Module* module;
       Name poll;
+      Name hostPoll;
       bool calls = false;
       void visitExpression(Expression* curr) {
         if (auto* call = curr->dynCast<Call>()) {
-          calls |= call->target != poll;
-        } else if (curr->is<CallIndirect>() || curr->is<CallRef>() ||
-                   ShallowEffectAnalyzer(PassOptions(), *module, curr).calls) {
+          calls |= call->target != poll && call->target != hostPoll;
+        } else if (curr->is<CallIndirect>() || curr->is<CallRef>()) {
           calls = true;
+        } else if (!curr->is<GlobalGet>() && !curr->is<GlobalSet>()) {
+          // (A global access never calls, and the budget's, in the ticks
+          // already inserted, names a global not yet added to the module.)
+          calls |= ShallowEffectAnalyzer(PassOptions(), *module, curr).calls;
         }
       }
     } scan;
     scan.module = &module;
     scan.poll = poll;
+    scan.hostPoll = hostPoll;
     scan.walk(expr);
     return scan.calls;
   };
@@ -2261,6 +2283,8 @@ addFireboxSignalPolls(Module& module, Index memories, bool memoryIs64) {
                     << function->name << " was not found in its body";
           }
         }
+        // (Like every tick in a catch body, this one polls the host poll; see
+        // below.)
         list.push_back(throttler.tick());
         list.push_back(catchBody);
         catchBody = builder.makeBlock(list, catchBody->type);
@@ -2325,6 +2349,42 @@ addFireboxSignalPolls(Module& module, Index memories, bool memoryIs64) {
     Fatal() << "asyncify-firebox-signal-polls: the module has no loop and no "
                "function that may lie on a call cycle, so no rewindable poll "
                "can be inserted";
+  }
+  // Catch bodies. Asyncify does not instrument a catch body (nor anything in
+  // one, a try body nested in it included), so an unwind that starts there
+  // runs the rest of the body on the way out and again on the rewind, and
+  // nothing reports it. Every tick in a catch body, at any depth (its
+  // landing, and those of the loops in it), therefore polls the host poll
+  // instead: that one delivers signals, but the host never replays a
+  // dispatch there, so a fork in a handler it runs does not unwind the
+  // caller. And since a call there may still try to unwind (any import may,
+  // for a snapshot), this mode makes Asyncify check after every call in a
+  // catch body that the state is still normal, and trap if it is not
+  // (AsyncifyAssertUnwindCorrectness).
+  for (auto& function : module.functions) {
+    if (!function->body) {
+      continue;
+    }
+    struct Retarget : public ExpressionStackWalker<Retarget> {
+      Name poll;
+      Name hostPoll;
+      void visitCall(Call* curr) {
+        if (curr->target != poll) {
+          return;
+        }
+        for (Index i = expressionStack.size() - 1; i > 0; i--) {
+          if (auto* tryy = expressionStack[i - 1]->dynCast<Try>()) {
+            if (expressionStack[i] != tryy->body) {
+              curr->target = hostPoll;
+              return;
+            }
+          }
+        }
+      }
+    } retarget;
+    retarget.poll = poll;
+    retarget.hostPoll = hostPoll;
+    retarget.walk(function->body);
   }
   {
     Builder builder(module);
@@ -2576,7 +2636,7 @@ struct FbxPollCertifier {
       void visitExpression(Expression* curr) {
         bool calls = false;
         if (auto* call = curr->dynCast<Call>()) {
-          calls = call->target != self->poll;
+          calls = !self->isPoll(call->target);
         } else if (curr->is<CallIndirect>() || curr->is<CallRef>() ||
                    ShallowEffectAnalyzer(self->passOptions, self->module, curr)
                      .calls) {
@@ -2600,7 +2660,27 @@ struct FbxPollCertifier {
   FbxPollCertifier(
     Module& module, Name poll, Name budget, Name state, int32_t throttle)
     : module(module), poll(poll), budget(budget), state(state),
-      throttle(throttle) {}
+      throttle(throttle) {
+    // The host poll of the same namespace delivers signals too (a landing in
+    // a catch body polls it, since it is no rewind site), so it counts as a
+    // poll: its calls are subject to the same rules as the rewindable one's.
+    if (auto* rewindable = module.getFunctionOrNull(poll)) {
+      for (auto& function : module.functions) {
+        if (function->imported() && function->base == "__fbx_signal_poll" &&
+            function->module == rewindable->module &&
+            function->getSig() == Signature(Type::none, Type::i32)) {
+          hostPoll = function->name;
+          break;
+        }
+      }
+    }
+  }
+
+  // The host poll, if the module imports it (see the constructor).
+  Name hostPoll;
+  bool isPoll(Name target) const {
+    return target == poll || (hostPoll.is() && target == hostPoll);
+  }
 
   void starve(const char* what) {
     if (!starvingWrites++) {
@@ -2722,8 +2802,8 @@ struct FbxPollCertifier {
     leave(st, -1);
   }
 
-  // A call (other than the poll, a host import that does not throw) or a
-  // throw at this point may raise an exception. It can leave every open arm,
+  // A call, a poll (whose signal handler may throw) or a throw at this point
+  // may raise an exception. It can leave every open arm,
   // and it reaches the handler of every open try; a handler starts from the
   // meet of these states.
   // A call that runs between a decrement and its test could decrement again
@@ -3207,13 +3287,18 @@ struct FbxPollCertifier {
       case Expression::CallId: {
         auto* call = curr->cast<Call>();
         walkChildren(curr, st);
-        if (call->target == poll) {
+        if (isPoll(call->target)) {
           // The reset comes first, so the budget is full while the poll runs
           // (its handlers may call back into the module).
           if (st.reachable && !st.arms.empty() && !st.arms.back().reset) {
             starve("a poll in an exhausted arm before the budget reset");
           }
           creditPoll(st);
+          // A signal handler the poll runs could throw out through it; the
+          // host does not promise otherwise, so the handlers of the open tries
+          // are reachable from here (after the poll, so the arm has reset and
+          // polled).
+          mayThrow(st);
         } else {
           callSite(st, call);
           mayThrow(st, true);
@@ -3951,7 +4036,8 @@ struct Asyncify : public Pass {
                  "with another list.";
     }
 
-    if (hasArgument("asyncify-firebox-signal-polls")) {
+    auto fireboxPolls = hasArgument("asyncify-firebox-signal-polls");
+    if (fireboxPolls) {
       if (!allImportsCanChangeState || !canIndirectChangeState ||
           !removeList.empty() || !onlyList.empty()) {
         Fatal() << "asyncify-firebox-signal-polls requires whole-module Asyncify";
@@ -4052,6 +4138,17 @@ struct Asyncify : public Pass {
       PassRunner runner(module);
       runner.add(std::make_unique<AsyncifyAssertInNonInstrumented>(
         &analyzer, pointerType, asyncifyMemory));
+      runner.add(
+        std::make_unique<AsyncifyAssertUnwindCorrectness>(&analyzer, module));
+      runner.setIsNested(true);
+      runner.setValidateGlobally(false);
+      runner.run();
+    } else if (fireboxPolls) {
+      // Firebox: Asyncify cannot unwind from a catch body, and one that
+      // starts there would run the rest of the body twice, silently. With
+      // polls, every call in a catch body is followed by a check that traps
+      // if the state is no longer normal, so such an unwind fails loudly.
+      PassRunner runner(module);
       runner.add(
         std::make_unique<AsyncifyAssertUnwindCorrectness>(&analyzer, module));
       runner.setIsNested(true);

@@ -405,6 +405,9 @@ For more on how to optimize effectively, see
     Fatal() << "asyncify-firebox-signal-polls: --extra-fuzz-command writes "
                "the module before its polls to the output path";
   }
+  if (fireboxPolls) {
+    armFireboxSignalPollCertifier();
+  }
   std::string specWrapper;
   if (emitSpecWrapper.size() > 0) {
     specWrapper = generateSpecWrapper(wasm);

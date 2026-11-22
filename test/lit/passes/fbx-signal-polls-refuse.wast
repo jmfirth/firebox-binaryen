@@ -61,6 +61,13 @@
 ;; state, which the certificate reads as zero.
 ;; RUN: echo '(module (import "wasix_32v1" "__fbx_signal_poll" (func (result i32))) (memory 1) (func (param i32) (loop $l (br_if $l (local.get 0)))))' > %t.eg.wat
 ;; RUN: not wasm-opt %t.eg.wat --asyncify --pass-arg=asyncify-firebox-signal-polls --pass-arg=asyncify-export-globals -o %t.eg.out 2>&1 | filecheck %s --check-prefix=EXPGLOB
+;; Only wasm-opt certifies what it writes; every other tool refuses the
+;; request, and writes nothing.
+;; RUN: echo '[]' > %t.graph.json
+;; RUN: not wasm-metadce %t.live.wat --graph-file %t.graph.json --asyncify --pass-arg=asyncify-firebox-signal-polls -O2 -o %t.md.out 2>&1 | filecheck %s --check-prefix=UNCERT
+;; RUN: not test -e %t.md.out
+;; RUN: not wasm2js %t.live.wat --asyncify --pass-arg=asyncify-firebox-signal-polls -O2 -o %t.js.out 2>&1 | filecheck %s --check-prefix=UNCERT
+;; RUN: not test -e %t.js.out
 ;; RUN: not test -e %t.eg.out
 
 ;; Recursion iterates with no loop: a function on a cycle of direct calls, and
@@ -105,6 +112,15 @@
 ;; catch destination is a landing too, and the tick that leads it passes.
 ;; RUN: echo '(module (import "wasix_32v1" "__fbx_signal_poll" (func (result i32))) (import "env" "g" (func $g)) (memory 1) (func $k (try (do (call $g)) (catch_all (call $g) (rethrow 0)))) (func (export "go") (call $k)))' > %t.landxr.wat
 ;; RUN: wasm-opt %t.landxr.wat -all --asyncify --pass-arg=asyncify-firebox-signal-polls -O2 --emit-exnref -S -o - | filecheck %s --check-prefix=LANDXR
+
+;; Asyncify cannot unwind from a catch body, so every tick in one polls the
+;; host poll (no rewind site), a loop's in it included, and every call in a
+;; catch body, a try body nested in one included, is followed by a trap if
+;; Asyncify's state is no longer normal. A loop in a try body is ticked as
+;; usual (the scan of a try body for calls reads the ticks already inserted).
+;; RUN: echo '(module (import "wasix_32v1" "__fbx_signal_poll" (func $hp (result i32))) (import "env" "io" (func $io)) (memory 1) (func $g) (func $k (export "k") (param $n i32) (try (do (loop $l (call $g) (br_if $l (local.get $n)))) (catch_all (loop $m (br_if $m (local.get $n))) (try (do (call $io)) (catch_all)) (call $g)))))' > %t.cbody.wat
+;; RUN: wasm-opt %t.cbody.wat -all --asyncify --pass-arg=asyncify-firebox-signal-polls -S -o - | filecheck %s --check-prefix=CBODY
+;; RUN: wasm-opt %t.cbody.wat -all --asyncify --pass-arg=asyncify-firebox-signal-polls -O2 --emit-exnref -o %t.cbody.out
 
 ;; A non-nullable reference result has no zero for Asyncify to return or
 ;; stash while unwinding: refused, not an assertion.
@@ -160,6 +176,7 @@
 ;; ASYIMP: the module imports asyncify.start_unwind, so it could change Asyncify's state
 ;; OK32: (import "wasix_32v1" "__fbx_signal_poll_asyncify"
 ;; EXPGLOB: asyncify-export-globals would export Asyncify's state
+;; UNCERT: --pass-arg=asyncify-firebox-signal-polls: {{wasm-metadce|wasm2js}} does not certify the polls in the module it writes; insert them with wasm-opt
 ;; REC: (func $fib
 ;; REC: (global.set $__fbx_asyncify_poll_budget
 ;; REC: (call $__fbx_signal_poll_asyncify)
@@ -181,19 +198,45 @@
 ;; LAND: (catch $e
 ;; LAND-NEXT: (local.set
 ;; LAND-NEXT: (pop i32)
-;; LAND: (call $__fbx_signal_poll_asyncify)
+;; LAND-NOT: __fbx_signal_poll_asyncify
+;; LAND: (call $fimport$0)
+;; LAND: (unreachable)
 ;; LAND: (call $g)
-;; LAND-NEXT: (rethrow
+;; LAND: (unreachable)
+;; LAND: (rethrow
 ;; LANDX: (func $k
 ;; LANDX: (catch_all
-;; LANDX: (call $__fbx_signal_poll_asyncify)
+;; LANDX-NOT: __fbx_signal_poll_asyncify
+;; LANDX: (call $fimport$0)
+;; LANDX: (unreachable)
 ;; LANDX: (call $g)
-;; LANDX-NEXT: (rethrow
+;; LANDX: (unreachable)
+;; LANDX: (rethrow
 ;; LANDXR: (try_table (catch_all_ref
 ;; LANDXR: (call $g)
-;; LANDXR: (call $__fbx_signal_poll_asyncify)
+;; LANDXR-NOT: __fbx_signal_poll_asyncify
+;; LANDXR: (call $fimport$0)
+;; LANDXR: (unreachable)
 ;; LANDXR: (call $g)
-;; LANDXR-NEXT: (throw_ref
+;; LANDXR: (unreachable)
+;; LANDXR: (throw_ref
+;; CBODY: (func $k
+;; CBODY: (try
+;; CBODY: (loop $l
+;; CBODY: (call $__fbx_signal_poll_asyncify)
+;; CBODY: (call $g)
+;; CBODY: (catch_all
+;; CBODY-NOT: __fbx_signal_poll_asyncify
+;; CBODY: (call $hp)
+;; CBODY: (unreachable)
+;; CBODY: (loop $m
+;; CBODY-NOT: __fbx_signal_poll_asyncify
+;; CBODY: (call $hp)
+;; CBODY: (unreachable)
+;; CBODY: (call $io)
+;; CBODY: (unreachable)
+;; CBODY: (call $g)
+;; CBODY: (unreachable)
 ;; NONDEF: Fatal: asyncify: a call returns a non-defaultable type ((ref func))
 ;; STATE: does not start Asyncify's state at 0
 ;; EXN: contains a try_table (exnref exception handling), which Asyncify cannot instrument

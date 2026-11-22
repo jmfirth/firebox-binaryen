@@ -58,6 +58,10 @@ void certifyFireboxSignalPollBytes(const std::vector<char>& bytes,
 void certifyFireboxSignalPollText(const std::string& text,
                                   FeatureSet features,
                                   const FireboxPollCertificate& certificate);
+// Firebox: a tool that certifies what it writes, as above, declares so before
+// its passes run. The poll insertion refuses to run in any other (a tool that
+// would write an uncertified module, or a library caller).
+void armFireboxSignalPollCertifier();
 Pass* createAvoidReinterpretsPass();
 Pass* createCoalesceLocalsPass();
 Pass* createCoalesceLocalsWithLearningPass();
