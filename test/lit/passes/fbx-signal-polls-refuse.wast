@@ -75,6 +75,33 @@
 ;; RUN: echo '(module (type $ii (func (param i32) (result i32))) (import "wasix_32v1" "__fbx_signal_poll" (func (result i32))) (memory 1) (table $t 1 1 funcref (ref.func $fib)) (func $fib (type $ii) (param $n i32) (result i32) (if (result i32) (i32.lt_s (local.get $n) (i32.const 2)) (then (local.get $n)) (else (call_indirect $t (type $ii) (i32.sub (local.get $n) (i32.const 1)) (i32.const 0))))))' > %t.tinit.wat
 ;; RUN: wasm-opt %t.tinit.wat --enable-reference-types --enable-gc --asyncify --pass-arg=asyncify-firebox-signal-polls -S -o - | filecheck %s --check-prefix=TINIT
 
+;; Work between ticks is bounded, not only cycles: in a call DAG where each
+;; function calls the one below twice, the first function whose bound on calls
+;; exceeds 1024 ($f10, 2046 calls) is throttled at its entry, and $f9 (1022) is
+;; not.
+;; RUN: echo '(module (import "wasix_32v1" "__fbx_signal_poll" (func (result i32))) (memory 1) (global $c (mut i32) (i32.const 0)) (func $f0 (global.set $c (i32.add (global.get $c) (i32.const 1)))) (func $f1 (call $f0) (call $f0)) (func $f2 (call $f1) (call $f1)) (func $f3 (call $f2) (call $f2)) (func $f4 (call $f3) (call $f3)) (func $f5 (call $f4) (call $f4)) (func $f6 (call $f5) (call $f5)) (func $f7 (call $f6) (call $f6)) (func $f8 (call $f7) (call $f7)) (func $f9 (call $f8) (call $f8)) (func $f10 (call $f9) (call $f9)) (func $f11 (call $f10) (call $f10)) (func (export "run") (call $f11)))' > %t.dag.wat
+;; RUN: wasm-opt %t.dag.wat --asyncify --pass-arg=asyncify-firebox-signal-polls -S -o - | filecheck %s --check-prefix=DAG
+;; RUN: wasm-opt %t.dag.wat --asyncify --pass-arg=asyncify-firebox-signal-polls -O2 -o %t.dag.out
+
+;; The certificate assumes Asyncify's state starts at 0; a pass that changes
+;; its initializer is refused.
+;; RUN: not wasm-opt %t.rec.wat --asyncify --pass-arg=asyncify-firebox-signal-polls --set-globals --pass-arg=set-globals@__asyncify_state=1 -o %t.st.out 2>&1 | filecheck %s --check-prefix=STATE
+;; RUN: not test -e %t.st.out
+
+;; Asyncify cannot flatten an exnref try_table; it is refused, not aborted on.
+;; RUN: echo '(module (import "wasix_32v1" "__fbx_signal_poll" (func (result i32))) (import "env" "f" (func $f)) (memory 1) (func (export "run") (try_table (catch_all 0) (call $f))))' > %t.exn.wat
+;; RUN: not wasm-opt %t.exn.wat -all --asyncify --pass-arg=asyncify-firebox-signal-polls -o %t.exn.out 2>&1 | filecheck %s --check-prefix=EXN
+;; RUN: not test -e %t.exn.out
+;; RUN: not wasm-opt %t.exn.wat -all --asyncify -o %t.exn2.out 2>&1 | filecheck %s --check-prefix=EXN
+
+;; A directory target is refused when it is opened, before anything is
+;; published.
+;; RUN: rm -rf %t.adir && mkdir %t.adir
+;; RUN: not wasm-opt %t.rec.wat --asyncify --pass-arg=asyncify-firebox-signal-polls --symbolmap=%t.adir -o %t.adir.out 2>&1 | filecheck %s --check-prefix=ISDIR
+;; RUN: not test -e %t.adir.out
+;; RUN: not wasm-opt %t.rec.wat --asyncify --pass-arg=asyncify-firebox-signal-polls --symbolmap=%t.adir.sym -o %t.adir 2>&1 | filecheck %s --check-prefix=ISDIR
+;; RUN: not test -e %t.adir.sym
+
 ;; With polls, --extra-fuzz-command (which writes the module before its polls
 ;; to the output path) is refused, and so is a run that would leave a source
 ;; map beside an uncertified output.
@@ -112,6 +139,14 @@
 ;; TINIT: (call $__fbx_signal_poll_asyncify)
 ;; TINIT: (call_indirect
 ;; XFUZZ: --extra-fuzz-command writes the module before its polls to the output path
+;; DAG: (func $f9
+;; DAG-NOT: __fbx_signal_poll_asyncify
+;; DAG: (func $f10
+;; DAG: (call $__fbx_signal_poll_asyncify)
+;; DAG: (func $f11
+;; STATE: does not start Asyncify's state at 0
+;; EXN: contains a try_table (exnref exception handling), which Asyncify cannot instrument
+;; ISDIR: Failed opening output file '{{.*}}adir': Is a directory
 ;; IND: (func $walk
 ;; IND: (call $__fbx_signal_poll_asyncify)
 ;; IND: (call_indirect

@@ -174,6 +174,7 @@ void ModuleWriter::writeBinary(Module& wasm, std::string filename) {
   if (!binaryCheck) {
     Output output(filename, Flags::Binary);
     writeBinary(wasm, output);
+    output.close();
     return;
   }
   // Firebox: the check runs once the binary writer and its buffer are gone,
@@ -186,6 +187,7 @@ void ModuleWriter::writeBinary(Module& wasm, std::string filename) {
   binaryCheck(bytes);
   Output output(filename, Flags::Binary);
   output.getStream().write(bytes.data(), bytes.size());
+  output.close();
 }
 
 void ModuleWriter::write(Module& wasm, Output& output) {

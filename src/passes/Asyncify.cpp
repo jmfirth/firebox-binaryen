@@ -1751,6 +1751,12 @@ std::unordered_map<const Module*, FireboxPollProvenance> fireboxProvenance;
 
 namespace {
 
+// Firebox: the most calls a function may make, counting those its callees
+// make, before it polls or ticks the budget (decrements and tests it). The
+// insertion throttles the entry of any function over it, and the certifier
+// refuses any function over it; see fireboxBoundedWorkFunctions.
+constexpr uint64_t fireboxCallBound = 1024;
+
 // Firebox: the first function with a tail call (`return_call`,
 // `return_call_indirect`, `return_call_ref`), or no name. A tail call to
 // itself iterates with no loop, so no loop poll can bound it.
@@ -1927,6 +1933,109 @@ std::unordered_set<Name> fireboxCycleFunctions(Module& module, Name poll) {
   return result;
 }
 
+// Firebox: the functions outside `checked` whose entry the insertion also
+// throttles so that work between ticks is bounded. A function outside every
+// call cycle polls nothing, but it can still do work exponential in the depth
+// of a call graph: 28 functions that each call the next twice make 2^28 calls.
+// So each function gets a static bound on the calls one invocation makes
+// before it ticks: a call to a function that is throttled at its entry (one
+// in `checked`, or one chosen here), to an import, or through a reference
+// counts 1; a direct call to any other function counts 1 plus that
+// function's bound; and a loop counts 1, since its body ticks on every
+// iteration (the calls inside it count nothing). Callees are bounded first,
+// and a function whose bound exceeds fireboxCallBound is chosen, so it counts
+// 1 to its callers. Outside `checked` the direct calls form no cycle (every
+// cycle has a member in it).
+std::unordered_set<Name>
+fireboxBoundedWorkFunctions(Module& module,
+                            const std::unordered_set<Name>& checked) {
+  struct Scan : PostWalker<Scan> {
+    Index loopDepth = 0;
+    std::vector<Name> direct;
+    uint64_t other = 0;
+    static void doEnterLoop(Scan* self, Expression**) { self->loopDepth++; }
+    static void doLeaveLoop(Scan* self, Expression**) { self->loopDepth--; }
+    static void scan(Scan* self, Expression** currp) {
+      if (!(*currp)->is<Loop>()) {
+        PostWalker<Scan>::scan(self, currp);
+        return;
+      }
+      self->pushTask(doLeaveLoop, currp);
+      PostWalker<Scan>::scan(self, currp);
+      self->pushTask(doEnterLoop, currp);
+    }
+    void visitLoop(Loop* curr) {
+      if (loopDepth == 1) {
+        other++;
+      }
+    }
+    void visitCall(Call* curr) {
+      if (loopDepth == 0) {
+        direct.push_back(curr->target);
+      }
+    }
+    void count() {
+      if (loopDepth == 0) {
+        other++;
+      }
+    }
+    void visitCallIndirect(CallIndirect* curr) { count(); }
+    void visitCallRef(CallRef* curr) { count(); }
+    void visitResume(Resume* curr) { count(); }
+    void visitResumeThrow(ResumeThrow* curr) { count(); }
+    void visitStackSwitch(StackSwitch* curr) { count(); }
+  };
+  std::unordered_map<Name, Scan> scans;
+  for (auto& function : module.functions) {
+    if (function->body && !checked.count(function->name)) {
+      scans[function->name].walk(function->body);
+    }
+  }
+  std::unordered_set<Name> chosen;
+  std::unordered_map<Name, uint64_t> bound;
+  const uint64_t over = fireboxCallBound + 1;
+  for (auto& root : module.functions) {
+    if (!scans.count(root->name) || bound.count(root->name)) {
+      continue;
+    }
+    std::unordered_set<Name> open{root->name};
+    std::vector<std::pair<Name, Index>> stack{{root->name, 0}};
+    while (!stack.empty()) {
+      auto [name, next] = stack.back();
+      auto& direct = scans[name].direct;
+      if (next < direct.size()) {
+        stack.back().second++;
+        auto callee = direct[next];
+        if (scans.count(callee) && !bound.count(callee) &&
+            !open.count(callee)) {
+          open.insert(callee);
+          stack.push_back({callee, 0});
+        }
+        continue;
+      }
+      uint64_t total = scans[name].other;
+      for (auto callee : direct) {
+        total += 1;
+        auto found = bound.find(callee);
+        if (scans.count(callee) && !chosen.count(callee)) {
+          // A callee still open would close a cycle, which `checked` rules
+          // out; count it as over, so this function is chosen.
+          total += found == bound.end() ? over : found->second;
+        }
+        total = std::min(total, over);
+      }
+      total = std::min(total, over);
+      if (total > fireboxCallBound) {
+        chosen.insert(name);
+      }
+      bound[name] = total;
+      open.erase(name);
+      stack.pop_back();
+    }
+  }
+  return chosen;
+}
+
 } // anonymous namespace
 
 // The runtime's legacy JIT middleware adds loop polls after Asyncify. A
@@ -2063,6 +2172,9 @@ addFireboxSignalPolls(Module& module, Index memories, bool memoryIs64) {
   // The set is taken before any poll exists, so a call to the poll cannot
   // join it.
   auto cycle = fireboxCycleFunctions(module, Name());
+  for (auto name : fireboxBoundedWorkFunctions(module, cycle)) {
+    cycle.insert(name);
+  }
   Throttle throttler{Builder(module), poll, budget};
   PollLoops walker(throttler);
   for (auto& function : module.functions) {
@@ -2108,20 +2220,21 @@ namespace {
 // An iteration polls when every path from the loop's header to a branch back to
 // it either calls the poll, or both decrements the budget and passes a test
 // that calls the poll whenever the budget is at or below zero. That second form
-// is the throttle the insertion emits. Recursion iterates too, so for every
-// function that may lie on a call cycle (fireboxCycleFunctions, recomputed
-// from the module being certified) every path from its entry to a call must
-// do the same. The throttle polls at least once every `throttle` iterations
-// only if nothing else refills the budget, so the certifier also proves, for
-// the whole module, that the budget is written only by decrements and by a
-// reset to `throttle`. A reset is reached only inside an exhausted arm (the
-// arm of a `budget <= 0` test), at most once and before the arm's poll, every
-// path out of such an arm (by an exception too) has reset and polled, and a
-// loop inside the arm polls in every iteration that resets. So every refill is
-// followed by a poll. The budget is an i32 that a decrement wraps, so
-// each decrement is tested before any other decrement, call, throw, loop
-// iteration or return; the budget then stays within [1 - 2 * throttle,
-// throttle], and never wraps.
+// is the throttle the insertion emits (a tick). Recursion iterates too, and
+// calls multiply work, so the certifier records which calls some path from
+// the function's entry reaches without a tick, and fireboxCertifyCalls proves
+// from those alone that every turn of a call cycle ticks and that a function
+// makes at most fireboxCallBound calls before it ticks. The throttle polls at
+// least once every `throttle` iterations only if nothing else refills the
+// budget, so the certifier also proves, for the whole module, that the budget
+// is written only by decrements and by a reset to `throttle`. A reset is
+// reached only inside an exhausted arm (the arm of a `budget <= 0` test), at
+// most once and before the arm's poll, every path out of such an arm (by an
+// exception too) has reset and polled, and a loop inside the arm polls in every
+// iteration that resets. So every refill is followed by a poll. The budget is
+// an i32 that a decrement wraps, so each decrement is tested before any other
+// decrement, call, throw, loop iteration or return; the budget then stays
+// within [1 - 2 * throttle, throttle], and never wraps.
 //
 // The analysis is a must-dataflow over the structured control flow, so a poll
 // counts only on the paths that execute it. Anything it cannot place in one of
@@ -2243,10 +2356,15 @@ struct FbxPollCertifier {
   // began.
   std::vector<Index> armLabels;
   std::vector<Index> armLoops;
-  // The functions that may lie on a call cycle (fireboxCycleFunctions), and
-  // whether the one being certified is one of them.
-  std::unordered_set<Name> cycle;
-  bool entryChecked = false;
+  // For each function, its calls that some path from its entry reaches
+  // without polling or both decrementing and testing the budget: the callee of
+  // each direct one, and how many others there are (indirect calls, calls to
+  // references and continuations).
+  struct UntickedCalls {
+    std::vector<Name> direct;
+    uint64_t other = 0;
+  };
+  std::unordered_map<Name, UntickedCalls> untickedCalls;
   // For each open try body, what holds at every point in it that may throw
   // (the meet of those states), and how many loops and arms were open at the
   // try.
@@ -2257,11 +2375,12 @@ struct FbxPollCertifier {
   };
   std::vector<ThrowSink> throwSinks;
 
+  // Counts the points where the budget may change (a write, a call), so an
+  // operand read before one is known to be stale.
+  uint64_t budgetEpoch = 0;
+
   Index unpolledLoops = 0;
   Name firstUnpolledFunction;
-  Index uncheckedEntries = 0;
-  Name firstUncheckedFunction;
-  bool entryFailed = false;
   Index starvingWrites = 0;
   Name firstStarvingFunction;
   std::string firstStarvingWhat;
@@ -2279,13 +2398,12 @@ struct FbxPollCertifier {
   }
 
   // The facts at index 0 of `loops` are those of the path from the function's
-  // entry. A function that may lie on a call cycle must, on every path from
-  // its entry to a call, poll or both decrement the budget and test it, so
-  // every turn of a cycle does.
+  // entry. Each call records whether every path from the entry to it polled or
+  // both decremented the budget and tested it (fireboxCertifyCalls reads
+  // these).
   void certify(Function* func) {
     function = func;
-    entryChecked = cycle.count(func->name);
-    entryFailed = false;
+    untickedCalls[func->name];
     FbxState st;
     st.loops.push_back({});
     walk(func->body, st);
@@ -2293,17 +2411,21 @@ struct FbxPollCertifier {
     exitFunction(st);
   }
 
-  // A call (other than the poll) at this point.
-  void callSite(const FbxState& st) {
-    if (!st.reachable || !entryChecked || entryFailed) {
+  // A call (other than the poll) at this point; `call` is null unless it is
+  // a direct call.
+  void callSite(const FbxState& st, Call* call) {
+    if (!st.reachable) {
       return;
     }
     auto& entry = st.loops[0];
-    if (!entry.polled && !(entry.decremented && entry.checked)) {
-      entryFailed = true;
-      if (!uncheckedEntries++) {
-        firstUncheckedFunction = function->name;
-      }
+    if (entry.polled || (entry.decremented && entry.checked)) {
+      return;
+    }
+    auto& calls = untickedCalls[function->name];
+    if (call) {
+      calls.direct.push_back(call->target);
+    } else {
+      calls.other++;
     }
   }
 
@@ -2428,6 +2550,7 @@ struct FbxPollCertifier {
   }
 
   void writeBudget(const FbxValue& value, FbxState& st) {
+    budgetEpoch++;
     if (!st.reachable) {
       // Code that normal execution never reaches writes the budget at most
       // once per rewind.
@@ -2849,9 +2972,10 @@ struct FbxPollCertifier {
           }
           creditPoll(st);
         } else {
-          callSite(st);
+          callSite(st, call);
           mayThrow(st);
         }
+        budgetEpoch++;
         st.forgetBudget();
         if (call->isReturn) {
           leave(st, -1);
@@ -2905,7 +3029,13 @@ struct FbxPollCertifier {
       case Expression::BinaryId: {
         auto* bin = curr->cast<Binary>();
         auto l = walk(bin->left, st);
+        auto epoch = budgetEpoch;
         auto r = walk(bin->right, st);
+        // The right operand changed the budget (or called code that may), so
+        // a budget-relative left operand is a value from before that change.
+        if (epoch != budgetEpoch && l.budgetRelative()) {
+          l = {};
+        }
         return binary(bin, l, r);
       }
       case Expression::TryId: {
@@ -2936,8 +3066,9 @@ struct FbxPollCertifier {
           curr, [&](Name& name) { branchTo(name, st); });
         if (curr->is<CallIndirect>() || curr->is<CallRef>() ||
             ShallowEffectAnalyzer(passOptions, module, curr).calls) {
-          callSite(st);
+          callSite(st, nullptr);
           mayThrow(st);
+          budgetEpoch++;
           st.forgetBudget();
         }
         if (curr->type == Type::unreachable) {
@@ -2953,6 +3084,144 @@ struct FbxPollCertifier {
 } // anonymous namespace
 
 namespace {
+
+// Firebox: certify the calls, from what the dataflow recorded of each
+// function's unticked calls (those some path from the function's entry reaches
+// without polling or both decrementing and testing the budget). This is
+// written apart from the insertion's choice of functions (fireboxCycleFunctions
+// and fireboxBoundedWorkFunctions) and shares no code with it, so a gap in one
+// is not a gap in both. It requires:
+//  - a function the host or an indirect call can enter (an export, the start
+//    function, or one named by a `ref.func` anywhere) makes no unticked call,
+//    so a cycle through such an entry ticks on every turn;
+//  - the direct unticked calls form no cycle, so every other cycle ticks;
+//  - a function makes at most fireboxCallBound calls before it ticks, where an
+//    unticked direct call to `g` counts 1 plus g's own count and any other
+//    call counts 1, so work with no tick between is bounded, not exponential
+//    in the depth of a call graph.
+void fireboxCertifyCalls(
+  Module& module,
+  const std::unordered_map<Name, FbxPollCertifier::UntickedCalls>& calls,
+  const char* where) {
+  auto untickedIn = [&](Name name) -> const FbxPollCertifier::UntickedCalls* {
+    auto found = calls.find(name);
+    return found == calls.end() ? nullptr : &found->second;
+  };
+  // The entries, enumerated here by hand: exports, the start function, and
+  // every `ref.func` in a function body, a global or table initializer, an
+  // element segment (offset and items) or a data segment offset.
+  std::unordered_set<Name> entries;
+  auto takeRefs = [&](Expression* expr) {
+    if (expr) {
+      for (auto* ref : FindAll<RefFunc>(expr).list) {
+        entries.insert(ref->func);
+      }
+    }
+  };
+  for (auto& function : module.functions) {
+    takeRefs(function->body);
+  }
+  for (auto& global : module.globals) {
+    takeRefs(global->init);
+  }
+  for (auto& table : module.tables) {
+    takeRefs(table->init);
+  }
+  for (auto& segment : module.elementSegments) {
+    takeRefs(segment->offset);
+    for (auto* item : segment->data) {
+      takeRefs(item);
+    }
+  }
+  for (auto& segment : module.dataSegments) {
+    takeRefs(segment->offset);
+  }
+  for (auto& exp : module.exports) {
+    if (exp->kind == ExternalKind::Function && exp->getInternalName()) {
+      entries.insert(*exp->getInternalName());
+    }
+  }
+  if (module.start) {
+    entries.insert(module.start);
+  }
+  Index uncheckedEntries = 0;
+  Name firstUncheckedEntry;
+  for (auto& function : module.functions) {
+    auto* unticked = untickedIn(function->name);
+    if (entries.count(function->name) && unticked &&
+        (unticked->other || !unticked->direct.empty())) {
+      if (!uncheckedEntries++) {
+        firstUncheckedEntry = function->name;
+      }
+    }
+  }
+  if (uncheckedEntries) {
+    Fatal() << "asyncify-firebox-signal-polls: the " << where << " has "
+            << uncheckedEntries
+            << " function(s) that the host or an indirect call can enter and "
+               "that reach a call without polling or testing the budget (the "
+               "first is "
+            << firstUncheckedEntry << ")";
+  }
+  // Each function's count, callees first, by an explicit depth-first walk; a
+  // callee still on the walk closes a cycle of unticked calls.
+  const uint64_t over = fireboxCallBound + 1;
+  std::unordered_map<Name, uint64_t> count;
+  std::unordered_set<Name> open;
+  Name firstCycle, firstOver;
+  for (auto& root : module.functions) {
+    if (count.count(root->name) || !untickedIn(root->name)) {
+      continue;
+    }
+    std::vector<std::pair<Name, Index>> stack{{root->name, 0}};
+    open.insert(root->name);
+    while (!stack.empty()) {
+      auto [name, next] = stack.back();
+      auto& direct = untickedIn(name)->direct;
+      if (next < direct.size()) {
+        stack.back().second++;
+        auto callee = direct[next];
+        if (!untickedIn(callee) || count.count(callee)) {
+          continue;
+        }
+        if (open.count(callee)) {
+          if (!firstCycle) {
+            firstCycle = callee;
+          }
+          continue;
+        }
+        open.insert(callee);
+        stack.push_back({callee, 0});
+        continue;
+      }
+      // A callee with no count is an import, or one on the cycle reported.
+      uint64_t total = untickedIn(name)->other;
+      for (auto callee : direct) {
+        auto found = count.find(callee);
+        total += 1 + (found == count.end() ? 0 : found->second);
+        total = std::min(total, over);
+      }
+      total = std::min(total, over);
+      if (total > fireboxCallBound && !firstOver) {
+        firstOver = name;
+      }
+      count[name] = total;
+      open.erase(name);
+      stack.pop_back();
+    }
+  }
+  if (firstCycle) {
+    Fatal() << "asyncify-firebox-signal-polls: the " << where
+            << " has a call cycle through function " << firstCycle
+            << " whose calls do not poll or test the budget first";
+  }
+  if (firstOver) {
+    Fatal() << "asyncify-firebox-signal-polls: the " << where
+            << " has a function (the first is " << firstOver
+            << ") that can make more than " << fireboxCallBound
+            << " calls without polling or testing the budget";
+  }
+}
 
 // Firebox: certify `module` against the poll, budget and state globals named
 // here. `where` says which form of the output is being read.
@@ -3006,12 +3275,19 @@ void certifyFireboxModule(Module& module,
             << throttle;
   }
   // The certificate reads Asyncify's state as zero during normal execution,
-  // so nothing outside the module may write it.
+  // so it must start at zero and nothing outside the module may write it.
   auto* state = module.getGlobalOrNull(stateName);
+  auto* stateInit =
+    state && state->init ? state->init->dynCast<Const>() : nullptr;
   if (!state || state->imported() || state->type != Type::i32 ||
       exported(ExternalKind::Global, stateName)) {
     Fatal() << "asyncify-firebox-signal-polls: the " << where
             << " has no private Asyncify state global";
+  }
+  if (!stateInit || stateInit->value.geti32() != 0) {
+    Fatal() << "asyncify-firebox-signal-polls: the " << where
+            << " does not start Asyncify's state at 0, which the poll "
+               "certificate assumes";
   }
   if (auto tail = firstFireboxTailCall(module)) {
     Fatal() << "asyncify-firebox-signal-polls: function " << tail << " in the "
@@ -3020,8 +3296,6 @@ void certifyFireboxModule(Module& module,
                "loop poll bounds it";
   }
   FbxPollCertifier certifier(module, poll, budgetName, stateName, throttle);
-  // The set is recomputed from this module, not taken from the insertion.
-  certifier.cycle = fireboxCycleFunctions(module, poll);
   for (auto& function : module.functions) {
     if (function->body) {
       certifier.certify(function.get());
@@ -3042,13 +3316,7 @@ void certifyFireboxModule(Module& module,
                "first in function "
             << certifier.firstUnpolledFunction << ")";
   }
-  if (certifier.uncheckedEntries) {
-    Fatal() << "asyncify-firebox-signal-polls: the " << where << " has "
-            << certifier.uncheckedEntries
-            << " function(s) that may lie on a call cycle and reach a call "
-               "without polling or testing the budget (the first is "
-            << certifier.firstUncheckedFunction << ")";
-  }
+  fireboxCertifyCalls(module, certifier.untickedCalls, where);
 }
 
 // The binary index of each function and global: imports first, then the
@@ -3318,6 +3586,13 @@ struct Asyncify : public Pass {
     for (auto& func : module->functions) {
       if (analyzer.needsInstrumentation(func.get())) {
         instrumentedFuncs.insert(func.get());
+        // Firebox: instrumentation flattens the function, and Flatten has no
+        // form for an exnref `try_table` (it aborts); refuse it instead.
+        if (func->body && !FindAll<TryTable>(func->body).list.empty()) {
+          Fatal() << "asyncify: function " << func->name
+                  << " contains a try_table (exnref exception handling), "
+                     "which Asyncify cannot instrument";
+        }
       }
     }
 

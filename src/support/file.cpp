@@ -24,6 +24,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -124,10 +125,17 @@ bool stagingActive = false;
 // (target, staged sibling) for every file opened while staging. The target is
 // canonical (see canonicalTarget), so two spellings of one file share an entry.
 std::vector<std::pair<std::string, std::string>> stagedFiles;
-// (target, contents) for every target that exists and is not a regular file
-// (a device such as /dev/null, a FIFO, a socket): no sibling can be renamed
-// over it, so what is written is held in memory and written to it at commit.
-std::vector<std::pair<std::string, std::shared_ptr<std::stringbuf>>> heldFiles;
+// Every target that exists and is not a regular file (a device such as
+// /dev/null, a FIFO, a socket): no sibling can be renamed over it, so what is
+// written is held in memory and written to it at commit. It is opened when it
+// is first named, so a target that cannot be opened is refused before anything
+// is published.
+struct HeldFile {
+  std::string target;
+  std::shared_ptr<std::stringbuf> contents;
+  std::shared_ptr<std::ofstream> file;
+};
+std::vector<HeldFile> heldFiles;
 // What the passes write to stdout while staging, and where stdout went before.
 std::stringbuf stagedStdout;
 std::streambuf* realStdout = nullptr;
@@ -224,7 +232,7 @@ void discardStagedFiles() {
 // target exists and is not a regular file; otherwise null.
 std::streambuf* heldBufferFor(const std::string& filename) {
 #ifndef _WIN32
-  std::lock_guard<std::mutex> lock(stagingMutex);
+  std::unique_lock<std::mutex> lock(stagingMutex);
   if (!stagingActive) {
     return nullptr;
   }
@@ -233,13 +241,27 @@ std::streambuf* heldBufferFor(const std::string& filename) {
   if (stat(target.c_str(), &info) != 0 || S_ISREG(info.st_mode)) {
     return nullptr;
   }
-  for (auto& [existing, held] : heldFiles) {
-    if (existing == target) {
-      return held.get();
+  for (auto& held : heldFiles) {
+    if (held.target == target) {
+      return held.contents.get();
     }
   }
-  heldFiles.emplace_back(target, std::make_shared<std::stringbuf>());
-  return heldFiles.back().second.get();
+  // Fatal's cleanup takes the lock, so it is released first.
+  if (S_ISDIR(info.st_mode)) {
+    lock.unlock();
+    wasm::Fatal() << "Failed opening output file '" << filename
+                  << "': " << strerror(EISDIR);
+  }
+  auto file = std::make_shared<std::ofstream>(
+    wasm::Path::to_path(target), std::ofstream::out | std::ofstream::binary);
+  if (!file->is_open()) {
+    auto error = errno;
+    lock.unlock();
+    wasm::Fatal() << "Failed opening output file '" << filename
+                  << "': " << strerror(error);
+  }
+  heldFiles.push_back({target, std::make_shared<std::stringbuf>(), file});
+  return heldFiles.back().contents.get();
 #else
   return nullptr;
 #endif
@@ -275,18 +297,43 @@ void wasm::OutputStaging::begin() {
   wasm::setFatalCleanup(discardStagedFiles);
 }
 
+// Every check that can refuse the invocation has passed; publish, in-memory
+// outputs first (stdout, then held targets, which were opened when first
+// named), and the staged files last, by rename. A failure is still a Fatal
+// while the staged files are staged, so their targets stay untouched.
 void wasm::OutputStaging::commit() {
-  std::vector<std::pair<std::string, std::string>> files;
-  std::vector<std::pair<std::string, std::shared_ptr<std::stringbuf>>> held;
   std::string printed;
+  std::vector<HeldFile> held;
   {
     std::lock_guard<std::mutex> lock(stagingMutex);
-    files.swap(stagedFiles);
-    held.swap(heldFiles);
     stagingActive = false;
     restoreStdout();
     printed = stagedStdout.str();
     stagedStdout.str("");
+    held.swap(heldFiles);
+  }
+  std::cout << printed << std::flush;
+  if (std::cout.fail()) {
+    Fatal() << "Failed writing to stdout: " << strerror(errno);
+  }
+  for (auto& file : held) {
+    auto bytes = file.contents->str();
+    file.file->write(bytes.data(), bytes.size());
+    file.file->flush();
+    if (file.file->fail()) {
+      Fatal() << "Failed writing output file '" << file.target
+              << "': " << strerror(errno);
+    }
+    file.file->close();
+    if (file.file->fail()) {
+      Fatal() << "Failed closing output file '" << file.target
+              << "': " << strerror(errno);
+    }
+  }
+  std::vector<std::pair<std::string, std::string>> files;
+  {
+    std::lock_guard<std::mutex> lock(stagingMutex);
+    files.swap(stagedFiles);
   }
   wasm::setFatalCleanup(nullptr);
   for (size_t i = 0; i < files.size(); i++) {
@@ -300,20 +347,10 @@ void wasm::OutputStaging::commit() {
               << "': " << strerror(error);
     }
   }
-  for (auto& [target, contents] : held) {
-    std::ofstream out(wasm::Path::to_path(target),
-                      std::ofstream::out | std::ofstream::binary);
-    auto bytes = contents->str();
-    if (!out.is_open() || !out.write(bytes.data(), bytes.size())) {
-      Fatal() << "Failed writing held output to '" << target
-              << "': " << strerror(errno);
-    }
-  }
-  std::cout << printed << std::flush;
 }
 
 wasm::Output::Output(const std::string& filename, Flags::BinaryOption binary)
-  : outfile(), out([this, filename, binary]() {
+  : filename(filename), outfile(), out([this, filename, binary]() {
       // Ensure a single return at the very end, to avoid clang-tidy warnings
       // about the types of different returns here.
       std::streambuf* buffer;
@@ -329,7 +366,8 @@ wasm::Output::Output(const std::string& filename, Flags::BinaryOption binary)
         if (auto* held = heldBufferFor(filename)) {
           buffer = held;
         } else {
-          outfile.open(wasm::Path::to_path(outputPathFor(filename)), flags);
+          opened = outputPathFor(filename);
+          outfile.open(wasm::Path::to_path(opened), flags);
           if (!outfile.is_open()) {
             Fatal() << "Failed opening output file '" << filename
                     << "': " << strerror(errno);
@@ -339,6 +377,40 @@ wasm::Output::Output(const std::string& filename, Flags::BinaryOption binary)
       }
       return buffer;
     }()) {}
+
+void wasm::Output::close() {
+  if (closed) {
+    return;
+  }
+  closed = true;
+  // The stream's state is sticky, so it records a failure of any write made
+  // through it, as well as of this flush.
+  out.flush();
+  bool failed = out.fail();
+  auto error = errno;
+  if (outfile.is_open()) {
+    outfile.close();
+    if (outfile.fail() && !failed) {
+      failed = true;
+      error = errno;
+    }
+  }
+  if (!failed) {
+    return;
+  }
+  if (!opened.empty()) {
+    std::remove(opened.c_str());
+  }
+  // Already unwinding from a Fatal that throws: it reports the failure.
+  if (std::uncaught_exceptions() > 0) {
+    return;
+  }
+  Fatal() << "Failed writing output file '"
+          << (filename.empty() || filename == "-" ? "stdout" : filename)
+          << "': " << strerror(error);
+}
+
+wasm::Output::~Output() noexcept(false) { close(); }
 
 void wasm::copy_file(std::string input, std::string output) {
   std::ifstream src(wasm::Path::to_path(input), std::ios::binary);
@@ -360,6 +432,12 @@ void wasm::flush_and_quick_exit(int code) {
 
   // To be safe, also flush at the C level.
   fflush(NULL);
+
+  // Firebox: output that did not reach stdout is not a success.
+  if (code == 0 && (std::cout.fail() || ferror(stdout))) {
+    std::cerr << "Fatal: Failed writing to stdout\n" << std::flush;
+    code = EXIT_FAILURE;
+  }
 
 #if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) ||     \
   __has_feature(memory_sanitizer) || __has_feature(leak_sanitizer) ||          \
