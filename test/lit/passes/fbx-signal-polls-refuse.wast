@@ -83,6 +83,13 @@
 ;; RUN: wasm-opt %t.dag.wat --asyncify --pass-arg=asyncify-firebox-signal-polls -S -o - | filecheck %s --check-prefix=DAG
 ;; RUN: wasm-opt %t.dag.wat --asyncify --pass-arg=asyncify-firebox-signal-polls -O2 -o %t.dag.out
 
+;; The return path: a function on a cycle also ticks after its last call, so a
+;; returning recursion ticks once per frame; an early `return` branches to that
+;; tick.
+;; RUN: echo '(module (import "wasix_32v1" "__fbx_signal_poll" (func (result i32))) (memory 1) (export "fib" (func $fib)) (func $fib (param $n i32) (result i32) (if (result i32) (i32.lt_s (local.get $n) (i32.const 2)) (then (return (local.get $n))) (else (i32.add (call $fib (i32.sub (local.get $n) (i32.const 1))) (call $fib (i32.sub (local.get $n) (i32.const 2))))))))' > %t.ret.wat
+;; RUN: wasm-opt %t.ret.wat --asyncify --pass-arg=asyncify-firebox-signal-polls -S -o - | filecheck %s --check-prefix=RET
+;; RUN: wasm-opt %t.ret.wat --asyncify --pass-arg=asyncify-firebox-signal-polls -O2 -o %t.ret.out
+
 ;; The certificate assumes Asyncify's state starts at 0; a pass that changes
 ;; its initializer is refused.
 ;; RUN: not wasm-opt %t.rec.wat --asyncify --pass-arg=asyncify-firebox-signal-polls --set-globals --pass-arg=set-globals@__asyncify_state=1 -o %t.st.out 2>&1 | filecheck %s --check-prefix=STATE
@@ -144,6 +151,11 @@
 ;; DAG: (func $f10
 ;; DAG: (call $__fbx_signal_poll_asyncify)
 ;; DAG: (func $f11
+;; RET: (func $fib
+;; RET: (block $fbx_exit
+;; RET: (call $__fbx_signal_poll_asyncify)
+;; RET: (br $fbx_exit
+;; RET: (call $__fbx_signal_poll_asyncify)
 ;; STATE: does not start Asyncify's state at 0
 ;; EXN: contains a try_table (exnref exception handling), which Asyncify cannot instrument
 ;; ISDIR: Failed opening output file '{{.*}}adir': Is a directory
