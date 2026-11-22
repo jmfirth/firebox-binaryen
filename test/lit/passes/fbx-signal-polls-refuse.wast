@@ -90,6 +90,19 @@
 ;; RUN: wasm-opt %t.ret.wat --asyncify --pass-arg=asyncify-firebox-signal-polls -S -o - | filecheck %s --check-prefix=RET
 ;; RUN: wasm-opt %t.ret.wat --asyncify --pass-arg=asyncify-firebox-signal-polls -O2 -o %t.ret.out
 
+;; The unwinding path: a catch body in a function on a cycle ticks first,
+;; after its pop is saved, so a recursion unwound by catch-and-rethrow ticks
+;; once per frame that handles the exception.
+;; RUN: echo '(module (import "wasix_32v1" "__fbx_signal_poll" (func (result i32))) (memory 1) (tag $e (param i32)) (func $g) (func $f (export "f") (param $n i32) (if (i32.eqz (local.get $n)) (then (throw $e (i32.const 1)))) (try (do (call $f (i32.sub (local.get $n) (i32.const 1)))) (catch $e (drop (pop i32)) (call $g) (rethrow 0)))))' > %t.land.wat
+;; RUN: wasm-opt %t.land.wat -all --asyncify --pass-arg=asyncify-firebox-signal-polls -S -o - | filecheck %s --check-prefix=LAND
+;; RUN: wasm-opt %t.land.wat -all --asyncify --pass-arg=asyncify-firebox-signal-polls -O2 -o %t.land.out
+
+;; A non-nullable reference result has no zero for Asyncify to return or
+;; stash while unwinding: refused, not an assertion.
+;; RUN: echo '(module (import "wasix_32v1" "__fbx_signal_poll" (func (result i32))) (memory 1) (elem declare func $g) (func $g (export "g") (param $n i32) (result (ref func)) (if (local.get $n) (then (drop (call $g (i32.sub (local.get $n) (i32.const 1)))))) (ref.func $g)))' > %t.nondef.wat
+;; RUN: not wasm-opt %t.nondef.wat -all --asyncify --pass-arg=asyncify-firebox-signal-polls -o %t.nondef.out 2>&1 | filecheck %s --check-prefix=NONDEF
+;; RUN: not test -e %t.nondef.out
+
 ;; The certificate assumes Asyncify's state starts at 0; a pass that changes
 ;; its initializer is refused.
 ;; RUN: not wasm-opt %t.rec.wat --asyncify --pass-arg=asyncify-firebox-signal-polls --set-globals --pass-arg=set-globals@__asyncify_state=1 -o %t.st.out 2>&1 | filecheck %s --check-prefix=STATE
@@ -156,6 +169,13 @@
 ;; RET: (call $__fbx_signal_poll_asyncify)
 ;; RET: (br $fbx_exit
 ;; RET: (call $__fbx_signal_poll_asyncify)
+;; LAND: (catch $e
+;; LAND-NEXT: (local.set
+;; LAND-NEXT: (pop i32)
+;; LAND: (call $__fbx_signal_poll_asyncify)
+;; LAND: (call $g)
+;; LAND-NEXT: (rethrow
+;; NONDEF: Fatal: asyncify: a call returns a non-defaultable type ((ref func))
 ;; STATE: does not start Asyncify's state at 0
 ;; EXN: contains a try_table (exnref exception handling), which Asyncify cannot instrument
 ;; ISDIR: Failed opening output file '{{.*}}adir': Is a directory
