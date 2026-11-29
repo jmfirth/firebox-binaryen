@@ -955,6 +955,7 @@ struct AsyncifyFlow : public Pass {
   void runOnFunction(Module* module_, Function* func_) override {
     module = module_;
     func = func_;
+    labels.reset();
     builder =
       std::make_unique<AsyncifyBuilder>(*module, pointerType, asyncifyMemory);
     // If the function cannot change our state, we have nothing to do -
@@ -962,6 +963,7 @@ struct AsyncifyFlow : public Pass {
     if (!analyzer->needsInstrumentation(func)) {
       return;
     }
+    findCallsWithLiveReferences();
     // Rewrite the function body.
     // Each function we enter will pop one from the stack, which is the index
     // of the next call to make.
@@ -1180,7 +1182,11 @@ private:
       } else if (doesCall(curr)) {
         // We reach here only in Scan phase, but we in effect "Finish" calls
         // here as well.
-        results.push_back(makeCallSupport(curr));
+        if (callsWithLiveReferences.contains(getCall(curr))) {
+          results.push_back(makeCallWithoutUnwind(curr));
+        } else {
+          results.push_back(makeCallSupport(curr));
+        }
         continue;
       } else if (auto* try_ = curr->dynCast<Try>()) {
         if (item.phase == Work::Scan) {
@@ -1194,6 +1200,60 @@ private:
         results.pop_back();
         results.push_back(try_);
         continue;
+      } else if (auto* tryTable = curr->dynCast<TryTable>()) {
+        // Firebox (#TZZ): an exnref try_table is linearized like a block. Its
+        // catch clauses have no bodies: they branch to labels, and the handler
+        // is ordinary code after the block they name, which we instrument
+        // like any other code (so, unlike a legacy catch body, a handler can
+        // unwind). While rewinding we enter the body and skip forward through
+        // it, as through any block; nothing throws while rewinding, so no
+        // catch is taken. Flatten left the try_table without a value.
+        if (item.phase == Work::Scan) {
+          if (tryTable->type.isConcrete()) {
+            Fatal() << "asyncify: function " << func->name
+                    << " has a try_table with a value after flattening";
+          }
+          work.push_back(Work{curr, Work::Finish});
+          work.push_back(Work{tryTable->body, Work::Scan});
+          continue;
+        }
+        tryTable->body = results.back();
+        results.pop_back();
+        results.push_back(tryTable);
+        continue;
+      } else if (auto* landing = getCatchLanding(curr)) {
+        // Firebox (#TZZ): the one value-carrying block flat IR keeps, the
+        // block a try_table catch delivers its values to (Flatten spills them
+        // with `(local.set $t (block $catch (result T) ...))`). While
+        // rewinding we pass through it without a catch, so we must neither
+        // fall out of it (it has no value to fall out with) nor run the set
+        // (it would clobber $t, which may hold a restored value). So the
+        // block ends in a branch past the set, which only a rewind reaches:
+        // in normal execution the block's own code always leaves it by a
+        // branch, as Flatten built it.
+        //   (block $skip (local.set $t (block $catch (result T)
+        //     ...linearized... (br $skip))))
+        if (item.phase == Work::Scan) {
+          work.push_back(Work{curr, Work::Finish});
+          work.push_back(Work{landing, Work::Scan});
+          continue;
+        }
+        auto* processed = results.back()->cast<Block>();
+        results.pop_back();
+        assert(processed == landing);
+        if (!landing->list.empty() && landing->list.back()->type.isConcrete()) {
+          Fatal() << "asyncify: function " << func->name
+                  << " has a catch landing block that falls through with a "
+                     "value";
+        }
+        if (!labels) {
+          labels = std::make_unique<LabelUtils::LabelManager>(func);
+        }
+        Name skip = labels->getUnique("asyncify-catch-landing-skip");
+        landing->list.push_back(builder->makeBreak(skip));
+        landing->finalize(landing->type);
+        results.push_back(builder->makeBlock(skip, {curr}, Type::none));
+        continue;
       }
       // We must handle all control flow above, and all things that can change
       // the state, so there should be nothing that can reach here - add it
@@ -1203,6 +1263,113 @@ private:
     }
     assert(results.size() == 1);
     return results.back();
+  }
+
+  // Allocates the labels this pass adds to the function, created on first
+  // use (a function with a catch landing).
+  std::unique_ptr<LabelUtils::LabelManager> labels;
+
+  // Firebox (#TZZ): the calls that may change the state after which a local
+  // of a reference type (an exnref a catch_ref or catch_all_ref delivered) is
+  // still live. Asyncify saves locals in linear memory, where a reference
+  // cannot go. These calls are where C++ cleanup code runs between catching
+  // an exception and rethrowing it: an unwind from one could not resume, so
+  // it is refused there (makeCallWithoutUnwind), and every other unwind point
+  // has no live reference, which lets AsyncifyLocals leave references out of
+  // what it saves. The liveness is exact (per instruction, on the flat IR
+  // before AsyncifyFlow adds its rewinding paths); AsyncifyLocals' own is per
+  // basic block, after those paths exist, and sees references live where no
+  // execution reads them.
+  std::unordered_set<Expression*> callsWithLiveReferences;
+
+  static Expression* getCall(Expression* curr) {
+    if (auto* set = curr->dynCast<LocalSet>()) {
+      return set->value;
+    }
+    if (auto* drop = curr->dynCast<Drop>()) {
+      return drop->value;
+    }
+    return curr;
+  }
+
+  void findCallsWithLiveReferences() {
+    callsWithLiveReferences.clear();
+    bool hasReference = false;
+    for (auto type : func->vars) {
+      hasReference |= !type.hasByteSize();
+    }
+    for (auto type : func->getParams()) {
+      hasReference |= !type.hasByteSize();
+    }
+    if (!hasReference) {
+      return;
+    }
+    struct Walker : public LivenessWalker<Walker, Visitor<Walker>> {
+      void note() {
+        if (currBasicBlock) {
+          currBasicBlock->contents.actions.emplace_back(getCurrentPointer());
+        }
+      }
+      void visitCall(Call* curr) { note(); }
+      void visitCallIndirect(CallIndirect* curr) { note(); }
+    };
+    Walker walker;
+    walker.setFunction(func);
+    walker.walkFunctionInModule(func, module);
+    for (auto& block : walker.basicBlocks) {
+      if (!walker.liveBlocks.contains(block.get())) {
+        continue;
+      }
+      auto live = block->contents.end;
+      auto& actions = block->contents.actions;
+      for (auto i = actions.size(); i > 0; i--) {
+        auto& action = actions[i - 1];
+        if (action.isGet()) {
+          live.insert(action.index);
+        } else if (action.isSet()) {
+          live.erase(action.index);
+        } else if ((*action.origin)->is<Call>() ||
+                   (*action.origin)->is<CallIndirect>()) {
+          if (!analyzer->canChangeState(*action.origin, func)) {
+            continue;
+          }
+          for (auto index : live) {
+            if (!func->getLocalType(index).hasByteSize()) {
+              callsWithLiveReferences.insert(*action.origin);
+              break;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Firebox (#TZZ): a call no unwind may pass through (see
+  // callsWithLiveReferences). It runs only in normal execution, so a rewind
+  // never targets it, and an unwind that starts beneath it traps here, before
+  // this frame could return as though it had been saved.
+  Expression* makeCallWithoutUnwind(Expression* curr) {
+    return makeMaybeSkip(builder->makeSequence(
+      curr,
+      builder->makeIf(builder->makeUnary(EqZInt32,
+                                         builder->makeStateCheck(State::Normal)),
+                      builder->makeUnreachable())));
+  }
+
+  // Firebox (#TZZ): the value-carrying block under a set or a drop (a catch
+  // landing, the only such block flat IR has), or null.
+  static Block* getCatchLanding(Expression* curr) {
+    Expression* value = nullptr;
+    if (auto* set = curr->dynCast<LocalSet>()) {
+      value = set->value;
+    } else if (auto* drop = curr->dynCast<Drop>()) {
+      value = drop->value;
+    }
+    auto* block = value ? value->dynCast<Block>() : nullptr;
+    if (block && block->name.is() && block->type.isConcrete()) {
+      return block;
+    }
+    return nullptr;
   }
 
   // Possibly skip some code, if rewinding.
@@ -1621,6 +1788,16 @@ private:
     for (auto* block : walker.liveBlocks) {
       if (walker.relevantBasicBlocks.contains(block)) {
         for (auto local : block->contents.start) {
+          // Firebox (#TZZ): no reference is live across a call an unwind
+          // passes through (AsyncifyFlow refuses the unwind at any call
+          // where one is), so a reference this analysis finds is live only
+          // on a rewinding path, where nothing reads it. It is not saved,
+          // and a rewind leaves it at its default. A tuple holding one keeps
+          // the old refusal (getByteSize).
+          auto type = func->getLocalType(local);
+          if (type.isRef()) {
+            continue;
+          }
           relevantLiveLocals.insert(local);
         }
       }
@@ -4385,13 +4562,6 @@ struct Asyncify : public Pass {
     for (auto& func : module->functions) {
       if (analyzer.needsInstrumentation(func.get())) {
         instrumentedFuncs.insert(func.get());
-        // Firebox: instrumentation flattens the function, and Flatten has no
-        // form for an exnref `try_table` (it aborts); refuse it instead.
-        if (func->body && !FindAll<TryTable>(func->body).list.empty()) {
-          Fatal() << "asyncify: function " << func->name
-                  << " contains a try_table (exnref exception handling), "
-                     "which Asyncify cannot instrument";
-        }
         // Firebox: an unwinding function returns a zero placeholder, and a
         // non-nullable reference has none (makeZero asserts); refuse it.
         if (func->getResults() != Type::none &&
