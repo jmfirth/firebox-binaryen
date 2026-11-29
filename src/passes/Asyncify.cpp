@@ -379,6 +379,11 @@ namespace {
 static const Name ASYNCIFY_STATE("__asyncify_state");
 static const Name ASYNCIFY_GET_STATE("asyncify_get_state");
 static const Name ASYNCIFY_DATA("__asyncify_data");
+// Firebox (#TZZ): how many calls no unwind may pass through are on this
+// instance's stack (makeCallWithoutUnwind). Exported, under this name, only by
+// a module that has such a call, so that a host about to unwind (a fork) can
+// refuse first instead of trapping beneath one.
+static const Name ASYNCIFY_NOUNWIND("__fbx_asyncify_nounwind");
 static const Name ASYNCIFY_START_UNWIND("asyncify_start_unwind");
 static const Name ASYNCIFY_STOP_UNWIND("asyncify_stop_unwind");
 static const Name ASYNCIFY_START_REWIND("asyncify_start_rewind");
@@ -555,6 +560,13 @@ public:
 class ModuleAnalyzer {
   Module& module;
   bool canIndirectChangeState;
+
+public:
+  // Firebox (#TZZ): set by any function that emits a call no unwind may pass
+  // through (AsyncifyFlow::makeCallWithoutUnwind runs function-parallel).
+  std::atomic<bool> usesNoUnwind{false};
+
+private:
 
   struct Info
     : public ModuleUtils::CallGraphPropertyAnalysis<Info>::FunctionInfo {
@@ -1348,12 +1360,29 @@ private:
   // callsWithLiveReferences). It runs only in normal execution, so a rewind
   // never targets it, and an unwind that starts beneath it traps here, before
   // this frame could return as though it had been saved.
+  //
+  // The call is bracketed by a count of such calls on this instance's stack
+  // (ASYNCIFY_NOUNWIND), which the host reads before it starts an unwind, so
+  // the trap is a backstop for a host that does not. A call that exits by
+  // throwing skips the decrement and leaves the count high, so later unwinds
+  // are refused: fail-closed. Such calls are in a cleanup or before a rethrow,
+  // where a throw out of the call ends in std::terminate.
   Expression* makeCallWithoutUnwind(Expression* curr) {
-    return makeMaybeSkip(builder->makeSequence(
-      curr,
-      builder->makeIf(builder->makeUnary(EqZInt32,
-                                         builder->makeStateCheck(State::Normal)),
-                      builder->makeUnreachable())));
+    analyzer->usesNoUnwind.store(true, std::memory_order_relaxed);
+    auto bump = [&](BinaryOp op) {
+      return builder->makeGlobalSet(
+        ASYNCIFY_NOUNWIND,
+        builder->makeBinary(op,
+                            builder->makeGlobalGet(ASYNCIFY_NOUNWIND, Type::i32),
+                            builder->makeConst(int32_t(1))));
+    };
+    return makeMaybeSkip(builder->makeBlock(
+      {bump(AddInt32),
+       curr,
+       bump(SubInt32),
+       builder->makeIf(builder->makeUnary(EqZInt32,
+                                          builder->makeStateCheck(State::Normal)),
+                       builder->makeUnreachable())}));
   }
 
   // Firebox (#TZZ): the value-carrying block under a set or a drop (a catch
@@ -4602,6 +4631,14 @@ struct Asyncify : public Pass {
       runner.setValidateGlobally(false);
       runner.run();
     }
+    // Firebox (#TZZ): export the no-unwind count where a call uses it, and
+    // drop it where none does, so such a module alone changes shape.
+    if (analyzer.usesNoUnwind.load()) {
+      module->addExport(Builder(*module).makeExport(
+        ASYNCIFY_NOUNWIND, ASYNCIFY_NOUNWIND, ExternalKind::Global));
+    } else {
+      module->removeGlobal(ASYNCIFY_NOUNWIND);
+    }
     if (asserts) {
       // Add asserts in non-instrumented code. Note we do not use an
       // instrumented pass runner here as we do want to run on all functions.
@@ -4675,6 +4712,13 @@ private:
       asyncifyData->base = ASYNCIFY_DATA;
     }
     module->addGlobal(std::move(asyncifyData));
+
+    // Firebox (#TZZ): see ASYNCIFY_NOUNWIND. Never imported: the count is this
+    // instance's own.
+    module->addGlobal(builder.makeGlobal(ASYNCIFY_NOUNWIND,
+                                         Type::i32,
+                                         builder.makeConst(int32_t(0)),
+                                         Builder::Mutable));
 
     if (exported) {
       module->addExport(builder.makeExport(
