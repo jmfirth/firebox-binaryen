@@ -1792,10 +1792,9 @@ private:
           // passes through (AsyncifyFlow refuses the unwind at any call
           // where one is), so a reference this analysis finds is live only
           // on a rewinding path, where nothing reads it. It is not saved,
-          // and a rewind leaves it at its default. A tuple holding one keeps
-          // the old refusal (getByteSize).
-          auto type = func->getLocalType(local);
-          if (type.isRef()) {
+          // and a rewind leaves it at its default. A tuple holding one is
+          // the same (a catch_ref delivers its payload with an exnref).
+          if (!func->getLocalType(local).hasByteSize()) {
             continue;
           }
           relevantLiveLocals.insert(local);

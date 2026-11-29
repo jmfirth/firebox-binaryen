@@ -8,12 +8,13 @@
 ;; refuses an unwind (it traps) rather than return as though it were saved.
 
 (module
- ;; CHECK:      (import "env" "sleep" (func $sleep (type $1)))
+ ;; CHECK:      (import "env" "sleep" (func $sleep (type $0)))
  (import "env" "sleep" (func $sleep))
- ;; CHECK:      (import "env" "use" (func $use (type $0) (param i32)))
+ ;; CHECK:      (import "env" "use" (func $use (type $1) (param i32)))
  (import "env" "use" (func $use (param i32)))
- ;; CHECK:      (tag $t (type $0) (param i32))
+ ;; CHECK:      (tag $t (type $1) (param i32))
  (tag $t (param i32))
+ (type $ref-catch (func (result i32 exnref)))
 
  ;; The setjmp shape: a call in the body, a catch delivering a value, and a
  ;; call in the handler.
@@ -272,7 +273,7 @@
  )
 
  ;; catch_all_ref then throw_ref: the exnref is dead across every call.
- ;; CHECK:      (func $rethrow-dead-across-calls (type $1)
+ ;; CHECK:      (func $rethrow-dead-across-calls (type $0)
  ;; CHECK-NEXT:  (local $0 i32)
  ;; CHECK-NEXT:  (local $1 exnref)
  ;; CHECK-NEXT:  (local.set $0
@@ -395,7 +396,7 @@
  )
 
  ;; A cleanup: the exnref is live across the call to $sleep.
- ;; CHECK:      (func $exnref-live-across-call (type $1)
+ ;; CHECK:      (func $exnref-live-across-call (type $0)
  ;; CHECK-NEXT:  (local $0 i32)
  ;; CHECK-NEXT:  (local $1 exnref)
  ;; CHECK-NEXT:  (local.set $0
@@ -534,5 +535,202 @@
   )
   (call $sleep)
   (throw_ref (local.get $e))
+ )
+
+ ;; A catch_ref delivers its payload with an exnref, as a tuple; a rethrow
+ ;; after a call keeps the tuple live across it, and the call refuses an
+ ;; unwind, as for a lone exnref.
+ ;; CHECK:      (func $tuple-live-across-call (type $0)
+ ;; CHECK-NEXT:  (local $0 i32)
+ ;; CHECK-NEXT:  (local $1 i32)
+ ;; CHECK-NEXT:  (local $2 (tuple i32 exnref))
+ ;; CHECK-NEXT:  (if
+ ;; CHECK-NEXT:   (i32.eq
+ ;; CHECK-NEXT:    (global.get $__asyncify_state)
+ ;; CHECK-NEXT:    (i32.const 2)
+ ;; CHECK-NEXT:   )
+ ;; CHECK-NEXT:   (then
+ ;; CHECK-NEXT:    (i32.store
+ ;; CHECK-NEXT:     (global.get $__asyncify_data)
+ ;; CHECK-NEXT:     (i32.sub
+ ;; CHECK-NEXT:      (i32.load
+ ;; CHECK-NEXT:       (global.get $__asyncify_data)
+ ;; CHECK-NEXT:      )
+ ;; CHECK-NEXT:      (i32.const 4)
+ ;; CHECK-NEXT:     )
+ ;; CHECK-NEXT:    )
+ ;; CHECK-NEXT:    (local.set $0
+ ;; CHECK-NEXT:     (i32.load
+ ;; CHECK-NEXT:      (i32.load
+ ;; CHECK-NEXT:       (global.get $__asyncify_data)
+ ;; CHECK-NEXT:      )
+ ;; CHECK-NEXT:     )
+ ;; CHECK-NEXT:    )
+ ;; CHECK-NEXT:   )
+ ;; CHECK-NEXT:  )
+ ;; CHECK-NEXT:  (local.set $1
+ ;; CHECK-NEXT:   (block $__asyncify_unwind (result i32)
+ ;; CHECK-NEXT:    (block $catch
+ ;; CHECK-NEXT:     (block $flatten-try-table-escape$0
+ ;; CHECK-NEXT:      (block $asyncify-catch-landing-skip0
+ ;; CHECK-NEXT:       (local.set $2
+ ;; CHECK-NEXT:        (block $flatten-try-table-catch$1 (type $4) (result i32 (ref exn))
+ ;; CHECK-NEXT:         (try_table (catch_ref $t $flatten-try-table-catch$1)
+ ;; CHECK-NEXT:          (if
+ ;; CHECK-NEXT:           (i32.or
+ ;; CHECK-NEXT:            (i32.eqz
+ ;; CHECK-NEXT:             (global.get $__asyncify_state)
+ ;; CHECK-NEXT:            )
+ ;; CHECK-NEXT:            (i32.eqz
+ ;; CHECK-NEXT:             (if (result i32)
+ ;; CHECK-NEXT:              (i32.eq
+ ;; CHECK-NEXT:               (global.get $__asyncify_state)
+ ;; CHECK-NEXT:               (i32.const 2)
+ ;; CHECK-NEXT:              )
+ ;; CHECK-NEXT:              (then
+ ;; CHECK-NEXT:               (i32.store
+ ;; CHECK-NEXT:                (global.get $__asyncify_data)
+ ;; CHECK-NEXT:                (i32.sub
+ ;; CHECK-NEXT:                 (i32.load
+ ;; CHECK-NEXT:                  (global.get $__asyncify_data)
+ ;; CHECK-NEXT:                 )
+ ;; CHECK-NEXT:                 (i32.const 4)
+ ;; CHECK-NEXT:                )
+ ;; CHECK-NEXT:               )
+ ;; CHECK-NEXT:               (i32.load
+ ;; CHECK-NEXT:                (i32.load
+ ;; CHECK-NEXT:                 (global.get $__asyncify_data)
+ ;; CHECK-NEXT:                )
+ ;; CHECK-NEXT:               )
+ ;; CHECK-NEXT:              )
+ ;; CHECK-NEXT:              (else
+ ;; CHECK-NEXT:               (local.get $1)
+ ;; CHECK-NEXT:              )
+ ;; CHECK-NEXT:             )
+ ;; CHECK-NEXT:            )
+ ;; CHECK-NEXT:           )
+ ;; CHECK-NEXT:           (then
+ ;; CHECK-NEXT:            (call $use
+ ;; CHECK-NEXT:             (i32.const 2)
+ ;; CHECK-NEXT:            )
+ ;; CHECK-NEXT:            (drop
+ ;; CHECK-NEXT:             (br_if $__asyncify_unwind
+ ;; CHECK-NEXT:              (i32.const 0)
+ ;; CHECK-NEXT:              (i32.eq
+ ;; CHECK-NEXT:               (global.get $__asyncify_state)
+ ;; CHECK-NEXT:               (i32.const 1)
+ ;; CHECK-NEXT:              )
+ ;; CHECK-NEXT:             )
+ ;; CHECK-NEXT:            )
+ ;; CHECK-NEXT:           )
+ ;; CHECK-NEXT:          )
+ ;; CHECK-NEXT:         )
+ ;; CHECK-NEXT:         (br_if $flatten-try-table-escape$0
+ ;; CHECK-NEXT:          (i32.eqz
+ ;; CHECK-NEXT:           (global.get $__asyncify_state)
+ ;; CHECK-NEXT:          )
+ ;; CHECK-NEXT:         )
+ ;; CHECK-NEXT:         (br $asyncify-catch-landing-skip0)
+ ;; CHECK-NEXT:        )
+ ;; CHECK-NEXT:       )
+ ;; CHECK-NEXT:      )
+ ;; CHECK-NEXT:      (br_if $catch
+ ;; CHECK-NEXT:       (i32.eqz
+ ;; CHECK-NEXT:        (global.get $__asyncify_state)
+ ;; CHECK-NEXT:       )
+ ;; CHECK-NEXT:      )
+ ;; CHECK-NEXT:     )
+ ;; CHECK-NEXT:     (if
+ ;; CHECK-NEXT:      (i32.eqz
+ ;; CHECK-NEXT:       (global.get $__asyncify_state)
+ ;; CHECK-NEXT:      )
+ ;; CHECK-NEXT:      (then
+ ;; CHECK-NEXT:       (return)
+ ;; CHECK-NEXT:      )
+ ;; CHECK-NEXT:     )
+ ;; CHECK-NEXT:    )
+ ;; CHECK-NEXT:    (local.set $0
+ ;; CHECK-NEXT:     (select
+ ;; CHECK-NEXT:      (local.get $0)
+ ;; CHECK-NEXT:      (tuple.extract 2 0
+ ;; CHECK-NEXT:       (local.get $2)
+ ;; CHECK-NEXT:      )
+ ;; CHECK-NEXT:      (global.get $__asyncify_state)
+ ;; CHECK-NEXT:     )
+ ;; CHECK-NEXT:    )
+ ;; CHECK-NEXT:    (if
+ ;; CHECK-NEXT:     (i32.eqz
+ ;; CHECK-NEXT:      (global.get $__asyncify_state)
+ ;; CHECK-NEXT:     )
+ ;; CHECK-NEXT:     (then
+ ;; CHECK-NEXT:      (call $use
+ ;; CHECK-NEXT:       (local.get $0)
+ ;; CHECK-NEXT:      )
+ ;; CHECK-NEXT:      (if
+ ;; CHECK-NEXT:       (global.get $__asyncify_state)
+ ;; CHECK-NEXT:       (then
+ ;; CHECK-NEXT:        (unreachable)
+ ;; CHECK-NEXT:       )
+ ;; CHECK-NEXT:      )
+ ;; CHECK-NEXT:     )
+ ;; CHECK-NEXT:    )
+ ;; CHECK-NEXT:    (if
+ ;; CHECK-NEXT:     (i32.eqz
+ ;; CHECK-NEXT:      (global.get $__asyncify_state)
+ ;; CHECK-NEXT:     )
+ ;; CHECK-NEXT:     (then
+ ;; CHECK-NEXT:      (throw_ref
+ ;; CHECK-NEXT:       (tuple.extract 2 1
+ ;; CHECK-NEXT:        (local.get $2)
+ ;; CHECK-NEXT:       )
+ ;; CHECK-NEXT:      )
+ ;; CHECK-NEXT:     )
+ ;; CHECK-NEXT:    )
+ ;; CHECK-NEXT:    (return)
+ ;; CHECK-NEXT:   )
+ ;; CHECK-NEXT:  )
+ ;; CHECK-NEXT:  (i32.store
+ ;; CHECK-NEXT:   (i32.load
+ ;; CHECK-NEXT:    (global.get $__asyncify_data)
+ ;; CHECK-NEXT:   )
+ ;; CHECK-NEXT:   (local.get $1)
+ ;; CHECK-NEXT:  )
+ ;; CHECK-NEXT:  (i32.store
+ ;; CHECK-NEXT:   (global.get $__asyncify_data)
+ ;; CHECK-NEXT:   (i32.add
+ ;; CHECK-NEXT:    (i32.load
+ ;; CHECK-NEXT:     (global.get $__asyncify_data)
+ ;; CHECK-NEXT:    )
+ ;; CHECK-NEXT:    (i32.const 4)
+ ;; CHECK-NEXT:   )
+ ;; CHECK-NEXT:  )
+ ;; CHECK-NEXT:  (i32.store
+ ;; CHECK-NEXT:   (i32.load
+ ;; CHECK-NEXT:    (global.get $__asyncify_data)
+ ;; CHECK-NEXT:   )
+ ;; CHECK-NEXT:   (local.get $0)
+ ;; CHECK-NEXT:  )
+ ;; CHECK-NEXT:  (i32.store
+ ;; CHECK-NEXT:   (global.get $__asyncify_data)
+ ;; CHECK-NEXT:   (i32.add
+ ;; CHECK-NEXT:    (i32.load
+ ;; CHECK-NEXT:     (global.get $__asyncify_data)
+ ;; CHECK-NEXT:    )
+ ;; CHECK-NEXT:    (i32.const 4)
+ ;; CHECK-NEXT:   )
+ ;; CHECK-NEXT:  )
+ ;; CHECK-NEXT: )
+ (func $tuple-live-across-call (export "d")
+  (local $p (tuple i32 exnref))
+  (local.set $p
+   (block $catch (type $ref-catch) (result i32 exnref)
+    (try_table (catch_ref $t $catch)
+     (call $use (i32.const 2))
+    )
+    (return)
+   )
+  )
+  (call $use (tuple.extract 2 0 (local.get $p)))
+  (throw_ref (tuple.extract 2 1 (local.get $p)))
  )
 )
