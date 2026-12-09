@@ -107,10 +107,20 @@ void Thread::mainLoop(void* self_) {
     self->parent->notifyThreadIsReady();
     {
       std::unique_lock<std::mutex> lock(self->mutex);
-      if (!self->done && !self->doWork) {
-        DEBUG_THREAD("thread waiting\n");
-        self->condition.wait(lock);
-      }
+      // Firebox (#V98): wait for work or for the end, not for any wakeup.
+      // A condition variable may wake with neither (a spurious wakeup, which
+      // POSIX and C++ both allow), and a thread that took that for a wakeup
+      // went round the loop, found no work, and reported itself ready a second
+      // time. The pool counts those reports to know every helper is done, so
+      // an extra one lets ThreadPool::work() return while a helper is still
+      // running its last function (the next passes then run on functions it
+      // is still changing, with state the caller has freed), or makes the
+      // count overshoot, so the main thread waits forever or fails the
+      // assertion in resetThreadsAreReady(). MEASURED with injected spurious
+      // wakeups; the commit message has the runs.
+      DEBUG_THREAD("thread waiting\n");
+      self->condition.wait(lock,
+                           [self]() { return self->done || self->doWork; });
     }
   }
 }
