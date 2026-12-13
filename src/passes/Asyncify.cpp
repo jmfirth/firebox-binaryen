@@ -4425,15 +4425,25 @@ static std::string getFullImportName(Name module, Name base) {
 //
 // So, before anything reads or adds a name, every pre-existing function and
 // global holding one of Asyncify's names moves to a fresh name, with every
-// use, and the program still calls (through its import) what it called. An
-// asyncify.* import moves too, and the analyzer gives it its canonical name
-// back. From then on, only Asyncify's own functions and globals carry those
-// names. Export names are the module's interface, and the host finds
-// Asyncify by them, so a module that already exports one is refused instead.
-// It is Asyncify's output (running Asyncify twice is not supported: stock
-// Binaryen aborts on the duplicate function), or it would hand the host one
-// of its own functions as Asyncify's.
-static void fireboxReserveAsyncifyNames(Module& module, bool exportGlobals) {
+// use, so the module's code still reaches the function, import or global it
+// named. (Which module's export the loader then binds such an import to is
+// not this pass's to decide: every asyncified module exports these names, so
+// a loader that resolves by name binds it to the first asyncified module in
+// scope, usually libc.so. That is firebox#RWZ.) An asyncify.* import moves
+// too, and the analyzer gives it its canonical name back. From then on, only
+// Asyncify's own functions and globals carry those names. Returns the
+// function renames, which the Asyncify lists are mapped through.
+//
+// Export names are the module's interface, and the host finds Asyncify by
+// them, so a module that already exports one is refused instead. It is
+// Asyncify's output (running Asyncify twice is not supported: stock Binaryen
+// aborts on the duplicate function), or it would hand the host one of its
+// own functions as Asyncify's. That includes __fbx_asyncify_nounwind, which
+// is refused even when this run would not export it (it exports it only for
+// a module with a call no unwind may pass), so the refusal does not depend
+// on the module's code.
+static std::map<Name, Name> fireboxReserveAsyncifyNames(Module& module,
+                                                        bool exportGlobals) {
   std::vector<Name> addedExports = {ASYNCIFY_START_UNWIND,
                                     ASYNCIFY_STOP_UNWIND,
                                     ASYNCIFY_START_REWIND,
@@ -4481,7 +4491,7 @@ static void fireboxReserveAsyncifyNames(Module& module, bool exportGlobals) {
     }
   }
   if (functionRenames.empty() && globalRenames.empty()) {
-    return;
+    return functionRenames;
   }
 
   // Calls, ref.func and the start function.
@@ -4533,6 +4543,53 @@ static void fireboxReserveAsyncifyNames(Module& module, bool exportGlobals) {
     } else if (theExport->kind == ExternalKind::Global) {
       if (auto it = globalRenames.find(*internal); it != globalRenames.end()) {
         theExport->setInternalName(it->second);
+      }
+    }
+  }
+  return functionRenames;
+}
+
+// Firebox (#HG6): an Asyncify list names functions as the user wrote them.
+// A plain name that fireboxReserveAsyncifyNames moved is mapped to the fresh
+// name, so the module's function gets what the list asked for (it was
+// otherwise retargeted: the old name then matched nothing, with only a
+// warning). A wildcard pattern is refused if the rename changes what it
+// selects, that is, it matches a moved function's old name and its fresh
+// name differently, since no rewrite of the pattern can be told to mean the
+// one and not the other.
+//
+// Asyncify's own asyncify.* imports are left out: the analyzer gives them
+// their canonical names back before any list is matched, so a list sees
+// them under the name it always did.
+static void fireboxMapAsyncifyList(Module& module,
+                                   String::Split& list,
+                                   const char* designation,
+                                   const std::map<Name, Name>& allRenames) {
+  std::map<Name, Name> renames;
+  for (auto& [oldName, newName] : allRenames) {
+    auto* func = module.getFunction(newName);
+    if (!(func->imported() && func->module == ASYNCIFY)) {
+      renames[oldName] = newName;
+    }
+  }
+  if (renames.empty()) {
+    return;
+  }
+  for (auto& entry : list) {
+    if (entry.find('*') == std::string::npos) {
+      if (auto it = renames.find(Name(entry)); it != renames.end()) {
+        entry = it->second.toString();
+      }
+      continue;
+    }
+    for (auto& [oldName, newName] : renames) {
+      if (String::wildcardMatch(entry, oldName.toString()) !=
+          String::wildcardMatch(entry, newName.toString())) {
+        Fatal() << "asyncify: the " << designation << "list pattern '"
+                << entry << "' would select the module's function " << oldName
+                << " differently once it is renamed to " << newName
+                << " (Asyncify reserves the name " << oldName
+                << "); list that function by its plain name instead";
       }
     }
   }
@@ -4677,7 +4734,14 @@ struct Asyncify : public Pass {
 
     // Firebox (#HG6): free Asyncify's names before anything adds or matches
     // one.
-    fireboxReserveAsyncifyNames(*module, exportGlobals);
+    auto fireboxFunctionRenames =
+      fireboxReserveAsyncifyNames(*module, exportGlobals);
+    fireboxMapAsyncifyList(
+      *module, removeList, "remove", fireboxFunctionRenames);
+    fireboxMapAsyncifyList(
+      *module, addList, "add", fireboxFunctionRenames);
+    fireboxMapAsyncifyList(
+      *module, onlyList, "only", fireboxFunctionRenames);
 
     auto fireboxPolls = hasArgument("asyncify-firebox-signal-polls");
     if (fireboxPolls) {
