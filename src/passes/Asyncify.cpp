@@ -429,7 +429,10 @@ public:
                 << Type(type)
                 << "), which Asyncify cannot stash while unwinding";
       }
-      auto global = prefix + Type(type).toString();
+      // Firebox (#HG6): a fresh name, so a module global of the same name
+      // neither collides with it nor is read as it.
+      auto global =
+        Names::getValidGlobalName(module, prefix + Type(type).toString());
       map[type] = global;
       rev[global] = type;
       module.addGlobal(builder.makeGlobal(
@@ -1678,7 +1681,7 @@ struct AsyncifyLocals : public WalkerPass<PostWalker<AsyncifyLocals>> {
   void visitCall(Call* curr) {
     // Replace calls to the fake intrinsics.
     if (curr->target == ASYNCIFY_UNWIND) {
-      replaceCurrent(builder->makeBreak(ASYNCIFY_UNWIND, curr->operands[0]));
+      replaceCurrent(builder->makeBreak(unwindLabel, curr->operands[0]));
     } else if (curr->target == ASYNCIFY_GET_CALL_INDEX) {
       replaceCurrent(builder->makeSequence(
         builder->makeIncStackPos(-4),
@@ -1738,6 +1741,11 @@ struct AsyncifyLocals : public WalkerPass<PostWalker<AsyncifyLocals>> {
     // around TODO: can this be the same index?
     auto unwindIndex = builder->addVar(func, Type::i32);
     rewindIndex = builder->addVar(func, Type::i32);
+    // Firebox (#HG6): the unwind block's label must not be one the body
+    // already defines, or an unwind inside a block of that name would branch
+    // to that block instead.
+    unwindLabel = Names::getValidNameGivenExisting(
+      ASYNCIFY_UNWIND, BranchUtils::getBranchTargets(func->body));
     // Rewrite the function body.
     builder = std::make_unique<AsyncifyBuilder>(
       *getModule(), pointerType, asyncifyMemory);
@@ -1758,7 +1766,7 @@ struct AsyncifyLocals : public WalkerPass<PostWalker<AsyncifyLocals>> {
                        makeLocalLoading()),
        builder->makeLocalSet(
          unwindIndex,
-         builder->makeBlock(ASYNCIFY_UNWIND,
+         builder->makeBlock(unwindLabel,
                             builder->makeSequence(func->body, barrier))),
        makeCallIndexPush(unwindIndex),
        makeLocalSaving()});
@@ -1777,6 +1785,7 @@ struct AsyncifyLocals : public WalkerPass<PostWalker<AsyncifyLocals>> {
 private:
   std::unique_ptr<AsyncifyBuilder> builder;
 
+  Name unwindLabel;
   Index rewindIndex;
   std::unordered_map<Type, Index> fakeCallLocals;
   std::set<Index> relevantLiveLocals;
@@ -4405,6 +4414,130 @@ static std::string getFullImportName(Name module, Name base) {
   return module.toString() + '.' + base.toString();
 }
 
+// Firebox (#HG6): Asyncify gives fixed names to what it adds (its control
+// functions, their exports, its globals) and then recognises its own control
+// functions and its intrinsics by those names alone. A module may already use
+// one. A program that imports an asyncified shared library's exported
+// asyncify_start_unwind (libtool's -dlpreopen table references every function
+// a library exports) has an import under that name, and Module::addFunction
+// then aborted the run. A function named like an intrinsic was worse: its
+// calls were taken for the intrinsic and silently replaced.
+//
+// So, before anything reads or adds a name, every pre-existing function and
+// global holding one of Asyncify's names moves to a fresh name, with every
+// use, and the program still calls (through its import) what it called. An
+// asyncify.* import moves too, and the analyzer gives it its canonical name
+// back. From then on, only Asyncify's own functions and globals carry those
+// names. Export names are the module's interface, and the host finds
+// Asyncify by them, so a module that already exports one is refused instead.
+// It is Asyncify's output (running Asyncify twice is not supported: stock
+// Binaryen aborts on the duplicate function), or it would hand the host one
+// of its own functions as Asyncify's.
+static void fireboxReserveAsyncifyNames(Module& module, bool exportGlobals) {
+  std::vector<Name> addedExports = {ASYNCIFY_START_UNWIND,
+                                    ASYNCIFY_STOP_UNWIND,
+                                    ASYNCIFY_START_REWIND,
+                                    ASYNCIFY_STOP_REWIND,
+                                    ASYNCIFY_GET_STATE,
+                                    ASYNCIFY_NOUNWIND};
+  if (exportGlobals) {
+    addedExports.push_back(ASYNCIFY_STATE);
+    addedExports.push_back(ASYNCIFY_DATA);
+  }
+  for (auto name : addedExports) {
+    if (module.getExportOrNull(name)) {
+      Fatal() << "asyncify: the module already exports " << name
+              << ", a name Asyncify gives its own export; it has been "
+                 "asyncified already, or it exports a function of its own "
+                 "that a host would take for Asyncify's";
+    }
+  }
+
+  const std::unordered_set<Name> functionNames = {ASYNCIFY_START_UNWIND,
+                                                  ASYNCIFY_STOP_UNWIND,
+                                                  ASYNCIFY_START_REWIND,
+                                                  ASYNCIFY_STOP_REWIND,
+                                                  ASYNCIFY_GET_STATE,
+                                                  ASYNCIFY_UNWIND,
+                                                  ASYNCIFY_GET_CALL_INDEX,
+                                                  ASYNCIFY_CHECK_CALL_INDEX};
+  const std::unordered_set<Name> globalNames = {
+    ASYNCIFY_STATE, ASYNCIFY_DATA, ASYNCIFY_NOUNWIND};
+
+  // Fresh names carry a numeric suffix, which no reserved name has, so a
+  // fresh name is never reserved, and distinct roots never share one.
+  std::map<Name, Name> functionRenames;
+  for (auto& func : module.functions) {
+    if (functionNames.contains(func->name)) {
+      functionRenames[func->name] =
+        Names::getValidFunctionName(module, func->name);
+    }
+  }
+  std::map<Name, Name> globalRenames;
+  for (auto& global : module.globals) {
+    if (globalNames.contains(global->name)) {
+      globalRenames[global->name] =
+        Names::getValidGlobalName(module, global->name);
+    }
+  }
+  if (functionRenames.empty() && globalRenames.empty()) {
+    return;
+  }
+
+  // Calls, ref.func and the start function.
+  ModuleUtils::renameFunctions(module, functionRenames);
+
+  for (auto& [oldName, newName] : globalRenames) {
+    module.getGlobal(oldName)->name = newName;
+  }
+  module.updateMaps();
+  struct GlobalUpdater : public WalkerPass<PostWalker<GlobalUpdater>> {
+    bool isFunctionParallel() override { return true; }
+
+    const std::map<Name, Name>& renames;
+
+    GlobalUpdater(const std::map<Name, Name>& renames) : renames(renames) {}
+
+    std::unique_ptr<Pass> create() override {
+      return std::make_unique<GlobalUpdater>(renames);
+    }
+
+    void maybeUpdate(Name& name) {
+      if (auto it = renames.find(name); it != renames.end()) {
+        name = it->second;
+      }
+    }
+
+    void visitGlobalGet(GlobalGet* curr) { maybeUpdate(curr->name); }
+    void visitGlobalSet(GlobalSet* curr) { maybeUpdate(curr->name); }
+  };
+  if (!globalRenames.empty()) {
+    GlobalUpdater updater(globalRenames);
+    PassRunner runner(&module);
+    updater.run(&runner, &module);
+    updater.runOnModuleCode(&runner, &module);
+  }
+
+  // renameFunctions leaves exports alone; an export keeps its external name
+  // and follows its function or global to the fresh internal name.
+  for (auto& theExport : module.exports) {
+    auto* internal = theExport->getInternalName();
+    if (!internal) {
+      continue;
+    }
+    if (theExport->kind == ExternalKind::Function) {
+      if (auto it = functionRenames.find(*internal);
+          it != functionRenames.end()) {
+        theExport->setInternalName(it->second);
+      }
+    } else if (theExport->kind == ExternalKind::Global) {
+      if (auto it = globalRenames.find(*internal); it != globalRenames.end()) {
+        theExport->setInternalName(it->second);
+      }
+    }
+  }
+}
+
 struct Asyncify : public Pass {
   // Adds calls.
   bool addsEffects() override { return true; }
@@ -4541,6 +4674,10 @@ struct Asyncify : public Pass {
       Fatal() << "It makes no sense to use both an asyncify only-list together "
                  "with another list.";
     }
+
+    // Firebox (#HG6): free Asyncify's names before anything adds or matches
+    // one.
+    fireboxReserveAsyncifyNames(*module, exportGlobals);
 
     auto fireboxPolls = hasArgument("asyncify-firebox-signal-polls");
     if (fireboxPolls) {
