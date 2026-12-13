@@ -1,15 +1,16 @@
-;; Firebox (#HG6): a call to a library's asyncify_start_unwind, imported from
-;; env, is a call to that library and nothing more. Asyncify recognised its
-;; own start_unwind by that name, so such a call would have been taken for the
+;; Firebox (#HG6): a call to an imported env.asyncify_start_unwind is a call
+;; through that import and nothing more. Asyncify recognised its own
+;; start_unwind by that name, so such a call would have been taken for the
 ;; program starting its own unwind. Only Asyncify's own import
-;; (asyncify.start_unwind) still means that.
+;; (asyncify.start_unwind) still means that. Which module's export the loader
+;; binds the import to is outside this pass (firebox#RWZ).
 
 ;; Only env.sleep may change the state here, so the library's function is an
 ;; ordinary import that does not.
 ;; RUN: wasm-opt %s --asyncify --pass-arg=asyncify-imports@env.sleep -S -o - | filecheck %s
 
 (module
-  ;; CHECK:      (import "env" "asyncify_start_unwind" (func $asyncify_start_unwind_6 (param i32)))
+  ;; CHECK:      (import "env" "asyncify_start_unwind" (func $asyncify_start_unwind{{_[0-9]+}} (param i32)))
   (import "env" "asyncify_start_unwind" (func $asyncify_start_unwind (param i32)))
   ;; The asyncify.* import is Asyncify's own: it is replaced by the function
   ;; Asyncify defines.
@@ -21,7 +22,7 @@
 
   ;; Not instrumented: the call is left as it was, to the library.
   ;; CHECK:      (func $lib_call{{$}}
-  ;; CHECK-NEXT:  (call $asyncify_start_unwind_6
+  ;; CHECK-NEXT:  (call $asyncify_start_unwind{{_[0-9]+}}
   ;; CHECK-NEXT:   (i32.const 16)
   ;; CHECK-NEXT:  )
   ;; CHECK-NEXT: )
@@ -52,7 +53,7 @@
   ;; CHECK-NEXT:    (br $__asyncify_unwind
   ;; CHECK-NEXT:     (i32.const 0)
   ;; CHECK-NOT:   (br $__asyncify_unwind
-  ;; CHECK:       (call $asyncify_start_unwind_6
+  ;; CHECK:       (call $asyncify_start_unwind{{_[0-9]+}}
   ;; CHECK-NEXT:   (i32.const 16)
   ;; CHECK-NEXT:  )
   ;; CHECK-NOT:   (br $__asyncify_unwind

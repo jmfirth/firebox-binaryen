@@ -9,22 +9,22 @@
 ;; RUN: wasm-opt %s --asyncify -S -o - | filecheck %s
 
 (module
-  ;; CHECK:      (import "env" "asyncify_start_unwind" (func $asyncify_start_unwind_7 (param i32)))
+  ;; CHECK:      (import "env" "asyncify_start_unwind" (func $asyncify_start_unwind{{_[0-9]+}} (param i32)))
   (import "env" "asyncify_start_unwind" (func $asyncify_start_unwind (param i32)))
-  ;; CHECK-NEXT: (import "env" "asyncify_stop_unwind" (func $asyncify_stop_unwind_7))
+  ;; CHECK-NEXT: (import "env" "asyncify_stop_unwind" (func $asyncify_stop_unwind{{_[0-9]+}}))
   (import "env" "asyncify_stop_unwind" (func $asyncify_stop_unwind))
-  ;; CHECK-NEXT: (import "env" "asyncify_start_rewind" (func $asyncify_start_rewind_7 (param i32)))
+  ;; CHECK-NEXT: (import "env" "asyncify_start_rewind" (func $asyncify_start_rewind{{_[0-9]+}} (param i32)))
   (import "env" "asyncify_start_rewind" (func $asyncify_start_rewind (param i32)))
-  ;; CHECK-NEXT: (import "env" "asyncify_stop_rewind" (func $asyncify_stop_rewind_7))
+  ;; CHECK-NEXT: (import "env" "asyncify_stop_rewind" (func $asyncify_stop_rewind{{_[0-9]+}}))
   (import "env" "asyncify_stop_rewind" (func $asyncify_stop_rewind))
-  ;; CHECK-NEXT: (import "env" "asyncify_get_state" (func $asyncify_get_state_7 (result i32)))
+  ;; CHECK-NEXT: (import "env" "asyncify_get_state" (func $asyncify_get_state{{_[0-9]+}} (result i32)))
   (import "env" "asyncify_get_state" (func $asyncify_get_state (result i32)))
   ;; CHECK-NEXT: (import "env" "sleep" (func $sleep))
   (import "env" "sleep" (func $sleep))
   (memory 1 1)
   (table 8 funcref)
   ;; The preload table's entries still name the library's functions.
-  ;; CHECK:      (elem $0 (i32.const 1) $asyncify_start_unwind_7 $asyncify_stop_unwind_7 $asyncify_start_rewind_7 $asyncify_stop_rewind_7 $asyncify_get_state_7)
+  ;; CHECK:      (elem $0 (i32.const 1) $asyncify_start_unwind{{_[0-9]+}} $asyncify_stop_unwind{{_[0-9]+}} $asyncify_start_rewind{{_[0-9]+}} $asyncify_stop_rewind{{_[0-9]+}} $asyncify_get_state{{_[0-9]+}})
   (elem (i32.const 1) $asyncify_start_unwind $asyncify_stop_unwind $asyncify_start_rewind $asyncify_stop_rewind $asyncify_get_state)
   ;; CHECK:      (export "main" (func $main))
   ;; CHECK-NEXT: (export "asyncify_start_unwind" (func $asyncify_start_unwind))

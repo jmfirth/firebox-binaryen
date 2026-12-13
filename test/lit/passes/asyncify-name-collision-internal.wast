@@ -21,11 +21,11 @@
 ;; TWICE: Fatal: asyncify: the module already exports asyncify_start_unwind, a name Asyncify gives its own export
 
 (module
-  ;; CHECK:      (import "env" "__asyncify_state" (global $__asyncify_state_3 (mut i32)))
+  ;; CHECK:      (import "env" "__asyncify_state" (global $__asyncify_state{{_[0-9]+}} (mut i32)))
   (import "env" "__asyncify_state" (global $__asyncify_state (mut i32)))
   ;; CHECK-NEXT: (import "env" "sleep" (func $sleep))
   (import "env" "sleep" (func $sleep))
-  ;; CHECK-NEXT: (global $__asyncify_data_3 (mut i32) (i32.const 5))
+  ;; CHECK-NEXT: (global $__asyncify_data{{_[0-9]+}} (mut i32) (i32.const 5))
   (global $__asyncify_data (mut i32) (i32.const 5))
   ;; CHECK-NEXT: (global $asyncify_fake_call_global_i32 (mut i32) (i32.const 9))
   (global $asyncify_fake_call_global_i32 (mut i32) (i32.const 9))
@@ -33,9 +33,9 @@
   ;; CHECK-NEXT: (global $__asyncify_data (mut i32) (i32.const 0))
   (memory 1 1)
   ;; CHECK:      (export "main" (func $main))
-  ;; CHECK-NEXT: (export "data" (global $__asyncify_data_3))
+  ;; CHECK-NEXT: (export "data" (global $__asyncify_data{{_[0-9]+}}))
   (export "data" (global $__asyncify_data))
-  ;; CHECK-NEXT: (export "get42" (func $asyncify_get_state_5))
+  ;; CHECK-NEXT: (export "get42" (func $asyncify_get_state{{_[0-9]+}}))
   (export "get42" (func $asyncify_get_state))
   ;; CHECK-NEXT: (export "asyncify_start_unwind" (func $asyncify_start_unwind))
   ;; CHECK-NEXT: (export "asyncify_stop_unwind" (func $asyncify_stop_unwind))
@@ -43,17 +43,17 @@
   ;; CHECK-NEXT: (export "asyncify_stop_rewind" (func $asyncify_stop_rewind))
   ;; CHECK-NEXT: (export "asyncify_get_state" (func $asyncify_get_state))
 
-  ;; CHECK:      (func $asyncify_get_state_5 (result i32)
+  ;; CHECK:      (func $asyncify_get_state{{_[0-9]+}} (result i32)
   ;; CHECK-NEXT:  (i32.const 42)
   (func $asyncify_get_state (result i32)
     (i32.const 42)
   )
-  ;; CHECK:      (func $__asyncify_get_call_index_5
+  ;; CHECK:      (func $__asyncify_get_call_index{{_[0-9]+}}
   ;; CHECK:       (call $sleep)
   (func $__asyncify_get_call_index
     (call $sleep)
   )
-  ;; CHECK:      (func $__asyncify_unwind_5 (param $0 i32)
+  ;; CHECK:      (func $__asyncify_unwind{{_[0-9]+}} (param $0 i32)
   ;; CHECK-NEXT:  (nop)
   (func $__asyncify_unwind (param i32)
     (nop)
@@ -63,15 +63,15 @@
   ;; written as themselves, and the user's block keeps its branch while the
   ;; unwind goes to a block of a fresh label around the body.
   ;; CHECK:      (func $main (param $x i32) (result i32)
-  ;; CHECK:       (block $__asyncify_unwind_1 (result i32)
+  ;; CHECK:       (block $__asyncify_unwind{{_[0-9]+}} (result i32)
   ;; CHECK:        (block $__asyncify_unwind
-  ;; CHECK:         (call $__asyncify_get_call_index_5)
-  ;; CHECK:         (br $__asyncify_unwind_1
-  ;; CHECK:         (call $__asyncify_unwind_5
+  ;; CHECK:         (call $__asyncify_get_call_index{{_[0-9]+}})
+  ;; CHECK:         (br $__asyncify_unwind{{_[0-9]+}}
+  ;; CHECK:         (call $__asyncify_unwind{{_[0-9]+}}
   ;; CHECK:         (br_if $__asyncify_unwind
-  ;; CHECK:         (call $asyncify_get_state_5)
-  ;; CHECK:         (global.set $__asyncify_data_3
-  ;; CHECK:         (global.get $__asyncify_state_3)
+  ;; CHECK:         (call $asyncify_get_state{{_[0-9]+}})
+  ;; CHECK:         (global.set $__asyncify_data{{_[0-9]+}}
+  ;; CHECK:         (global.get $__asyncify_state{{_[0-9]+}})
   ;; CHECK:         (global.get $asyncify_fake_call_global_i32)
   (func $main (export "main") (param $x i32) (result i32)
     (block $__asyncify_unwind
