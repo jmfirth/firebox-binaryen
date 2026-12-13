@@ -142,11 +142,14 @@
 ;; RUN: not wasm-opt %t.rec.wat --asyncify --pass-arg=asyncify-firebox-signal-polls --set-globals --pass-arg=set-globals@__asyncify_state=1 -o %t.st.out 2>&1 | filecheck %s --check-prefix=STATE
 ;; RUN: not test -e %t.st.out
 
-;; Asyncify cannot flatten an exnref try_table; it is refused, not aborted on.
+;; An exnref try_table is no longer a refusal: since #TZZ (039a6bba5), Flatten
+;; has a try_table arm and Asyncify instruments it like a block, so the call
+;; inside it may unwind. With polls the module is certified and written.
 ;; RUN: echo '(module (import "wasix_32v1" "__fbx_signal_poll" (func (result i32))) (import "env" "f" (func $f)) (memory 1) (func (export "run") (try_table (catch_all 0) (call $f))))' > %t.exn.wat
-;; RUN: not wasm-opt %t.exn.wat -all --asyncify --pass-arg=asyncify-firebox-signal-polls -o %t.exn.out 2>&1 | filecheck %s --check-prefix=EXN
-;; RUN: not test -e %t.exn.out
-;; RUN: not wasm-opt %t.exn.wat -all --asyncify -o %t.exn2.out 2>&1 | filecheck %s --check-prefix=EXN
+;; RUN: wasm-opt %t.exn.wat -all --asyncify --pass-arg=asyncify-firebox-signal-polls -S -o %t.exn.out
+;; RUN: filecheck %s --check-prefix=EXN < %t.exn.out
+;; RUN: filecheck %s --check-prefix=EXNPOLL < %t.exn.out
+;; RUN: wasm-opt %t.exn.wat -all --asyncify -S -o - | filecheck %s --check-prefix=EXN
 
 ;; A directory target is refused when it is opened, before anything is
 ;; published.
@@ -250,7 +253,16 @@
 ;; CBODY: (unreachable)
 ;; NONDEF: Fatal: asyncify: a call returns a non-defaultable type ((ref func))
 ;; STATE: does not start Asyncify's state at 0
-;; EXN: contains a try_table (exnref exception handling), which Asyncify cannot instrument
+;; EXNPOLL: (import "wasix_32v1" "__fbx_signal_poll_asyncify"
+;; EXN:      (try_table (catch_all $label)
+;; EXN:       (call $f)
+;; EXN-NEXT:  (if
+;; EXN-NEXT:   (i32.eq
+;; EXN-NEXT:    (global.get $__asyncify_state)
+;; EXN-NEXT:    (i32.const 1)
+;; EXN-NEXT:   )
+;; EXN-NEXT:   (then
+;; EXN-NEXT:    (br $__asyncify_unwind
 ;; ISDIR: Failed opening output file '{{.*}}adir': Is a directory
 ;; IND: (func $walk
 ;; IND: (call $__fbx_signal_poll_asyncify)
