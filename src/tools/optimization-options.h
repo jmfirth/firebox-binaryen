@@ -401,6 +401,23 @@ struct OptimizationOptions : public ToolOptions {
 
   bool runningPasses() { return passes.size() > 0; }
 
+  // Firebox (#8TW): for the compiler driver's request, --asyncify, --no-inline
+  // and then -O2, leave out the last. At that level Asyncify already runs the
+  // function optimizer twice over every function it changes, and it changes
+  // nothing else; what it leaves alone was optimized, or was asked not to be,
+  // by the compiler. Any other request runs as written.
+  void dropOptimizationAfterAsyncify() {
+    // Under -s the driver also strips the features section, last.
+    if ((passes.size() == 3 ||
+         (passes.size() == 4 && passes[3].name == "strip-target-features")) &&
+        passes[0].name == "asyncify" && passes[1].name == "no-inline" &&
+        passes[2].name == DEFAULT_OPT_PASSES &&
+        passes[2].optimizeLevel == 2 && passes[2].shrinkLevel == 0 &&
+        !passOptions.arguments.contains("asyncify-firebox-signal-polls")) {
+      passes.erase(passes.begin() + 2);
+    }
+  }
+
   void runPasses(Module& wasm) {
     PassRunner passRunner(&wasm, passOptions);
     if (debug) {

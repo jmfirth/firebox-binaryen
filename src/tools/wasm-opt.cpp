@@ -431,6 +431,14 @@ For more on how to optimize effectively, see
 
   bool translateToExnref = wasm.features.hasExceptionHandling() && emitExnref;
 
+#if defined(__wasm__) && !defined(__EMSCRIPTEN__)
+  // Firebox (#8TW): only in the guest, and only under the name the guest's
+  // compiler driver calls. As wasm-opt this is upstream's tool.
+  if (Path::getBaseName(argv[0]) == "fbx-transform") {
+    options.dropOptimizationAfterAsyncify();
+  }
+#endif
+
   // Firebox #Q9M: a file a pass writes (a symbol map, separated data, a
   // BINARYEN_PASS_DEBUG dump) is staged until the checks after the passes
   // accept the invocation, so a refused invocation writes nothing.
