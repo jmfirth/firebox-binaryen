@@ -182,6 +182,14 @@ size_t ThreadPool::getNumCores() {
     }
   }
 #endif
+#if defined(__wasm__) && !defined(__EMSCRIPTEN__)
+  // Firebox (#8TW): at most four workers unless BINARYEN_CORES asks for more.
+  // This build is what the guest's compiler driver runs after every link. The
+  // workers contend for malloc's one lock, so past a few they mostly wait: in
+  // a make of a small C project, one per core (ten) used 165 to 179 CPU-s and
+  // 39 to 40 s, four used 75 CPU-s and 31 to 32 s.
+  num = std::min(num, size_t(4));
+#endif
   if (getenv("BINARYEN_CORES")) {
     num = std::stoi(getenv("BINARYEN_CORES"));
   }
