@@ -17,6 +17,7 @@
 #ifndef wasm_tools_optimization_options_h
 #define wasm_tools_optimization_options_h
 
+#include "ir/utils.h"
 #include "tool-options.h"
 
 //
@@ -401,21 +402,23 @@ struct OptimizationOptions : public ToolOptions {
 
   bool runningPasses() { return passes.size() > 0; }
 
-  // Firebox (#8TW): for the compiler driver's request, --asyncify, --no-inline
-  // and then -O2, leave out the last. At that level Asyncify already runs the
-  // function optimizer twice over every function it changes, and it changes
-  // nothing else; what it leaves alone was optimized, or was asked not to be,
-  // by the compiler. Any other request runs as written.
-  void dropOptimizationAfterAsyncify() {
-    // Under -s the driver also strips the features section, last.
-    if ((passes.size() == 3 ||
-         (passes.size() == 4 && passes[3].name == "strip-target-features")) &&
-        passes[0].name == "asyncify" && passes[1].name == "no-inline" &&
-        passes[2].name == DEFAULT_OPT_PASSES &&
-        passes[2].optimizeLevel == 2 && passes[2].shrinkLevel == 0 &&
-        !passOptions.arguments.contains("asyncify-firebox-signal-polls")) {
-      passes.erase(passes.begin() + 2);
+  // Firebox (#8TW): run a -O2 and its like only on a module that has a very
+  // large function.
+  bool optimizeOnlyLargeFunctions = false;
+
+  // Engines refuse a function with more than 50,000 locals or 7,654,321 bytes,
+  // and compile one with many locals slowly. The limits here are far below
+  // that, and far above ordinary code: SQLite at -O0 has at most 184 locals in
+  // a function, and 75 KB. An expression takes up to 18 bytes.
+  static bool hasLargeFunction(Module& wasm) {
+    for (auto& func : wasm.functions) {
+      if (!func->imported() &&
+          (func->getNumLocals() > 1000 ||
+           Measurer::measure(func->body) > 200 * 1000)) {
+        return true;
+      }
     }
+    return false;
   }
 
   void runPasses(Module& wasm) {
@@ -438,6 +441,10 @@ struct OptimizationOptions : public ToolOptions {
         // runner so that anything already queued is run (since we can only run
         // after those things).
         flush();
+
+        if (optimizeOnlyLargeFunctions && !hasLargeFunction(wasm)) {
+          continue;
+        }
 
         // -O3/-Oz etc. always set their own optimize/shrinkLevels.
         assert(pass.optimizeLevel);

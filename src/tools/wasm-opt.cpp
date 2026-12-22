@@ -73,6 +73,31 @@ willRemoveDebugInfo(const std::vector<OptimizationOptions::PassInfo>& passes) {
   return false;
 }
 
+#if defined(__wasm__) && !defined(__EMSCRIPTEN__)
+// Firebox (#8TW): whether these are exactly the arguments that the guest's
+// compiler driver gives after a link:
+//   OUT --asyncify --no-inline=* -O2 [--enable-memory64]
+//   (-g | --strip-target-features) -o OUT
+// Its -O2 is there for Asyncify, which adds code and locals to the functions it
+// changes. But Asyncify already cleans those up, twice, when the level is not
+// 0; the -O2 is a third run, over the whole module. The other functions are as
+// the compiler left them, optimized or not, as its user asked.
+static bool isCompilerDriverRequest(int argc, const char* argv[]) {
+  std::vector<std::string> args(argv + 1, argv + argc);
+  if (args.size() < 7) {
+    return false;
+  }
+  std::vector<std::string> want{args[0], "--asyncify", "--no-inline=*", "-O2"};
+  if (args[4] == "--enable-memory64") {
+    want.push_back(args[4]);
+  }
+  want.push_back(args[want.size()] == "-g" ? "-g" : "--strip-target-features");
+  want.push_back("-o");
+  want.push_back(args.back());
+  return args == want;
+}
+#endif
+
 //
 // main
 //
@@ -434,9 +459,9 @@ For more on how to optimize effectively, see
 #if defined(__wasm__) && !defined(__EMSCRIPTEN__)
   // Firebox (#8TW): only in the guest, and only under the name the guest's
   // compiler driver calls. As wasm-opt this is upstream's tool.
-  if (Path::getBaseName(argv[0]) == "fbx-transform") {
-    options.dropOptimizationAfterAsyncify();
-  }
+  options.optimizeOnlyLargeFunctions =
+    Path::getBaseName(argv[0]) == "fbx-transform" &&
+    isCompilerDriverRequest(argc, argv);
 #endif
 
   // Firebox #Q9M: a file a pass writes (a symbol map, separated data, a
