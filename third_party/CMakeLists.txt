@@ -25,7 +25,11 @@ endif()
 if(BUILD_MIMALLOC)
   # Match static/dynamic linking between libbinaryen and mimalloc
   set(MI_BUILD_SHARED ${BUILD_SHARED_LIBS})
-  if (BUILD_SHARED_LIBS)
+  if(APPLE)
+    # Firebox (#V98): see BUILD_MIMALLOC in the main CMakeLists.txt.
+    set(MI_BUILD_SHARED ON)
+  endif()
+  if(MI_BUILD_SHARED)
     set(MI_BUILD_STATIC OFF)
   endif()
   set(MI_BUILD_OBJECT OFF)
@@ -42,7 +46,7 @@ if(BUILD_MIMALLOC)
   # (They can still be enabled via MIMALLOC_VERBOSE=1 wasm-opt ...)
   add_compile_definitions(MI_DEBUG=0)
 
-  if(BUILD_SHARED_LIBS)
+  if(MI_BUILD_SHARED)
     add_subdirectory(mimalloc)
   else()
     # No need to install libmimalloc.a when it's linked statically into the tools.

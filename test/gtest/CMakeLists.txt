@@ -26,6 +26,7 @@ set(unittest_SOURCES
   json.cpp
   lattices.cpp
   local-graph.cpp
+  malloc.cpp
   possible-contents.cpp
   principal-type.cpp
   printing.cpp

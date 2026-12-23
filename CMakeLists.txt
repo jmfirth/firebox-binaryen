@@ -59,7 +59,27 @@ endif()
 # workloads / high core count machines. But it also works with dynamic linking
 # with a small performance advantage in some cases over the glibc allocator.
 # See https://github.com/WebAssembly/binaryen/issues/5561.
-option(BUILD_MIMALLOC "Build with mimalloc allocator" OFF)
+#
+# Firebox (#V98): on by default on macOS, for correctness. The system's
+# allocator for pieces up to 256 bytes (the "nano zone", measured on macOS
+# 15.7.2) can give one piece to two owners: its lock-free list is guarded by a
+# 10-bit count, so a thread paused inside malloc() while others make 1024 calls
+# on the same block stores a stale list head, and the block's free count is
+# wrong from then on. The pool helpers allocate constantly, and on a busy
+# machine they are paused constantly. Forced, this crashes any pass, and a run
+# that finishes may have computed with damaged data. It is probably the cause
+# of our rare crashes; nobody has caught it unforced.
+set(BUILD_MIMALLOC_DEFAULT OFF)
+if(APPLE AND NOT "${CMAKE_CXX_FLAGS}" MATCHES "-fsanitize")
+  set(BUILD_MIMALLOC_DEFAULT ON)
+endif()
+option(BUILD_MIMALLOC "Build with mimalloc allocator" ${BUILD_MIMALLOC_DEFAULT})
+if(BUILD_MIMALLOC_DEFAULT AND NOT BUILD_MIMALLOC)
+  # A build folder from before the default changed keeps its cached OFF.
+  message(WARNING "BUILD_MIMALLOC is OFF: these tools will use macOS's own "
+                  "allocator, which can damage memory on a busy machine "
+                  "(Firebox #V98). Configure with -DBUILD_MIMALLOC=ON.")
+endif()
 
 # Turn this off to install only tools and not static/dynamic libs.
 option(INSTALL_LIBS "Install libraries" ON)
@@ -477,11 +497,16 @@ if(BUILD_LLVM_DWARF)
 endif()
 
 if(BUILD_MIMALLOC)
-  if(NOT(CMAKE_SYSTEM_NAME STREQUAL "Linux") OR EMSCRIPTEN)
-    message(FATAL_ERROR "Linking mimalloc is only supported on Linux.")
+  if(NOT(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR APPLE) OR EMSCRIPTEN)
+    message(FATAL_ERROR "Linking mimalloc is only supported on Linux and macOS.")
   endif()
   message(STATUS "Building with mimalloc allocator.")
-  if(BUILD_SHARED_LIBS)
+  if(APPLE)
+    # Firebox (#V98): always the shared library. Only a dylib loaded at launch
+    # can take over malloc() and free() for the whole process, libc++ and
+    # libSystem included; nothing calls it by name.
+    target_link_libraries(binaryen PUBLIC mimalloc)
+  elseif(BUILD_SHARED_LIBS)
     target_link_options(mimalloc PRIVATE "-Wl,--as-needed")
     target_link_libraries(binaryen PRIVATE mimalloc)
   else()
