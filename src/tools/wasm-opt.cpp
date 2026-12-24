@@ -74,8 +74,8 @@ willRemoveDebugInfo(const std::vector<OptimizationOptions::PassInfo>& passes) {
 }
 
 #if defined(__wasm__) && !defined(__EMSCRIPTEN__)
-// Firebox (#8TW): whether these are exactly the arguments that the guest's
-// compiler driver gives after a link:
+// Firebox (#8TW): whether these are the arguments that the guest's compiler
+// driver gives after a link, whatever the first and the last one are:
 //   OUT --asyncify --no-inline=* -O2 [--enable-memory64]
 //   (-g | --strip-target-features) -o OUT
 // Its -O2 is there for Asyncify, which adds code and locals to the functions it
@@ -96,6 +96,14 @@ static bool isCompilerDriverRequest(int argc, const char* argv[]) {
   want.push_back("-o");
   want.push_back(args.back());
   return args == want;
+}
+
+// Whether the first argument is an input file, and the last one the same file.
+// The driver always asks for that. An option in the first place leaves the
+// input to stdin.
+static bool isInPlace(int argc, const char* argv[]) {
+  std::string input = argv[1];
+  return !input.empty() && input[0] != '-' && input == argv[argc - 1];
 }
 #endif
 
@@ -462,9 +470,12 @@ For more on how to optimize effectively, see
   // compiler driver calls. As wasm-opt this is upstream's tool.
   if (Path::getBaseName(argv[0]) == "fbx-transform" &&
       isCompilerDriverRequest(argc, argv)) {
-    options.optimizeOnlyLargeFunctions = true;
-    // "1" is what --pass-arg stores for a flag.
-    options.passOptions.arguments["asyncify-firebox-optimize-once"] = "1";
+    options.optimizeOnlyIfLargeFunctions = true;
+    if (isInPlace(argc, argv)) {
+      options.optimizeOnlyLargeFunctions = true;
+      // "1" is what --pass-arg stores for a flag.
+      options.passOptions.arguments["asyncify-firebox-optimize-once"] = "1";
+    }
   }
 #endif
 

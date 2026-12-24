@@ -403,8 +403,10 @@ struct OptimizationOptions : public ToolOptions {
 
   bool runningPasses() { return passes.size() > 0; }
 
-  // Firebox (#8TW): run a -O2 and its like only on the very large functions of
-  // a module, and only its function passes.
+  // Firebox (#8TW): run a -O2 and its like only if the module has a very large
+  // function.
+  bool optimizeOnlyIfLargeFunctions = false;
+  // Then run it only on those functions, and only its function passes.
   bool optimizeOnlyLargeFunctions = false;
 
   // Engines refuse a function with more than 50,000 locals or 7,654,321 bytes,
@@ -444,17 +446,20 @@ struct OptimizationOptions : public ToolOptions {
         // after those things).
         flush();
 
-        if (optimizeOnlyLargeFunctions) {
+        if (optimizeOnlyIfLargeFunctions) {
           auto large = getLargeFunctions(wasm);
-          if (!large.empty()) {
+          if (large.empty()) {
+            continue;
+          }
+          if (optimizeOnlyLargeFunctions) {
             auto options = passOptions;
             options.optimizeLevel = *pass.optimizeLevel;
             options.shrinkLevel = *pass.shrinkLevel;
             PassUtils::FilteredPassRunner runner(&wasm, large, options);
             runner.addDefaultFunctionOptimizationPasses();
             runner.run();
+            continue;
           }
-          continue;
         }
 
         // -O3/-Oz etc. always set their own optimize/shrinkLevels.
