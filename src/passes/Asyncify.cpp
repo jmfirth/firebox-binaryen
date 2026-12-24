@@ -257,6 +257,14 @@
 //      Logs out instrumentation decisions to the console. This can help figure
 //      out why a certain function was instrumented.
 //
+//   --pass-arg=asyncify-firebox-optimize-once
+//
+//      Firebox (#8TW): when optimizing, clean a function up only before the
+//      code that saves and restores its locals is added, not again after it.
+//      Which locals are saved is settled by then, so an unwind takes the same
+//      room. The second run costs more than a third of the time of a link's
+//      transform; without it the module is about 2% larger.
+//
 //   --pass-arg=asyncify-memory@memory
 //      Picks which exported memory of the module to store and load data from
 //      and to (useful if the module contains multiple memories).
@@ -4660,6 +4668,7 @@ struct Asyncify : public Pass {
     auto exportGlobals = hasArgument("asyncify-export-globals");
     auto secondaryMemory = hasArgument("asyncify-in-secondary-memory");
     auto propagateAddList = hasArgument("asyncify-propagate-addlist");
+    auto optimizeOnce = hasArgument("asyncify-firebox-optimize-once");
 
     // Firebox #Q9M: the memory arguments are read whatever the module looks
     // like, and a value that cannot apply is refused rather than ignored.
@@ -4875,7 +4884,7 @@ struct Asyncify : public Pass {
       }
       runner.add(std::make_unique<AsyncifyLocals>(
         &analyzer, pointerType, asyncifyMemory));
-      if (optimize) {
+      if (optimize && !optimizeOnce) {
         runner.addDefaultFunctionOptimizationPasses();
       }
       runner.setIsNested(true);

@@ -18,6 +18,7 @@
 #define wasm_tools_optimization_options_h
 
 #include "ir/utils.h"
+#include "passes/pass-utils.h"
 #include "tool-options.h"
 
 //
@@ -402,23 +403,24 @@ struct OptimizationOptions : public ToolOptions {
 
   bool runningPasses() { return passes.size() > 0; }
 
-  // Firebox (#8TW): run a -O2 and its like only on a module that has a very
-  // large function.
+  // Firebox (#8TW): run a -O2 and its like only on the very large functions of
+  // a module, and only its function passes.
   bool optimizeOnlyLargeFunctions = false;
 
   // Engines refuse a function with more than 50,000 locals or 7,654,321 bytes,
   // and compile one with many locals slowly. The limits here are far below
   // that, and far above ordinary code: SQLite at -O0 has at most 184 locals in
   // a function, and 75 KB. An expression takes up to 18 bytes.
-  static bool hasLargeFunction(Module& wasm) {
+  static PassUtils::FuncSet getLargeFunctions(Module& wasm) {
+    PassUtils::FuncSet large;
     for (auto& func : wasm.functions) {
       if (!func->imported() &&
           (func->getNumLocals() > 1000 ||
            Measurer::measure(func->body) > 200 * 1000)) {
-        return true;
+        large.insert(func.get());
       }
     }
-    return false;
+    return large;
   }
 
   void runPasses(Module& wasm) {
@@ -442,7 +444,16 @@ struct OptimizationOptions : public ToolOptions {
         // after those things).
         flush();
 
-        if (optimizeOnlyLargeFunctions && !hasLargeFunction(wasm)) {
+        if (optimizeOnlyLargeFunctions) {
+          auto large = getLargeFunctions(wasm);
+          if (!large.empty()) {
+            auto options = passOptions;
+            options.optimizeLevel = *pass.optimizeLevel;
+            options.shrinkLevel = *pass.shrinkLevel;
+            PassUtils::FilteredPassRunner runner(&wasm, large, options);
+            runner.addDefaultFunctionOptimizationPasses();
+            runner.run();
+          }
           continue;
         }
 

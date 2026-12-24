@@ -79,9 +79,10 @@ willRemoveDebugInfo(const std::vector<OptimizationOptions::PassInfo>& passes) {
 //   OUT --asyncify --no-inline=* -O2 [--enable-memory64]
 //   (-g | --strip-target-features) -o OUT
 // Its -O2 is there for Asyncify, which adds code and locals to the functions it
-// changes. But Asyncify already cleans those up, twice, when the level is not
-// 0; the -O2 is a third run, over the whole module. The other functions are as
-// the compiler left them, optimized or not, as its user asked.
+// changes. But Asyncify already cleans those up itself when the level is not 0,
+// and once is enough; the -O2 is a further run, over the whole module. The
+// other functions are as the compiler left them, optimized or not, as its user
+// asked.
 static bool isCompilerDriverRequest(int argc, const char* argv[]) {
   std::vector<std::string> args(argv + 1, argv + argc);
   if (args.size() < 7) {
@@ -459,9 +460,12 @@ For more on how to optimize effectively, see
 #if defined(__wasm__) && !defined(__EMSCRIPTEN__)
   // Firebox (#8TW): only in the guest, and only under the name the guest's
   // compiler driver calls. As wasm-opt this is upstream's tool.
-  options.optimizeOnlyLargeFunctions =
-    Path::getBaseName(argv[0]) == "fbx-transform" &&
-    isCompilerDriverRequest(argc, argv);
+  if (Path::getBaseName(argv[0]) == "fbx-transform" &&
+      isCompilerDriverRequest(argc, argv)) {
+    options.optimizeOnlyLargeFunctions = true;
+    // "1" is what --pass-arg stores for a flag.
+    options.passOptions.arguments["asyncify-firebox-optimize-once"] = "1";
+  }
 #endif
 
   // Firebox #Q9M: a file a pass writes (a symbol map, separated data, a
