@@ -76,19 +76,24 @@ willRemoveDebugInfo(const std::vector<OptimizationOptions::PassInfo>& passes) {
 #if defined(__wasm__) && !defined(__EMSCRIPTEN__)
 // Firebox (#8TW): whether these are the arguments that the guest's compiler
 // driver gives after a link, whatever the first and the last one are:
-//   OUT --asyncify --no-inline=* -O2 [--enable-memory64]
+//   OUT --asyncify --no-inline=* (-O2 | -Os | -Oz) [--enable-memory64]
 //   (-g | --strip-target-features) -o OUT
-// Its -O2 is there for Asyncify, which adds code and locals to the functions it
-// changes. But Asyncify already cleans those up itself when the level is not 0,
-// and once is enough; the -O2 is a further run, over the whole module. The
-// other functions are as the compiler left them, optimized or not, as its user
-// asked.
+// Its level is there for Asyncify, which adds code and locals to the functions
+// it changes. The other functions are as the compiler left them, optimized or
+// not, as its user asked, so the level is not run over the whole module.
+//
+// The code that Asyncify adds only costs file size: the engine's optimizer
+// removes it when it compiles the module (#Y8G). So -O2, which the driver sends
+// unless the user asked for a small program, cleans none of it up. -Os and -Oz
+// let Asyncify clean up once.
 static bool isCompilerDriverRequest(int argc, const char* argv[]) {
   std::vector<std::string> args(argv + 1, argv + argc);
   if (args.size() < 7) {
     return false;
   }
-  std::vector<std::string> want{args[0], "--asyncify", "--no-inline=*", "-O2"};
+  auto small = args[3] == "-Os" || args[3] == "-Oz";
+  std::vector<std::string> want{
+    args[0], "--asyncify", "--no-inline=*", small ? args[3] : "-O2"};
   if (args[4] == "--enable-memory64") {
     want.push_back(args[4]);
   }
@@ -474,7 +479,10 @@ For more on how to optimize effectively, see
     if (isInPlace(argc, argv)) {
       options.optimizeOnlyLargeFunctions = true;
       // "1" is what --pass-arg stores for a flag.
-      options.passOptions.arguments["asyncify-firebox-optimize-once"] = "1";
+      options.passOptions
+        .arguments[std::string(argv[4]) == "-O2"
+                     ? "asyncify-firebox-optimize-before"
+                     : "asyncify-firebox-optimize-once"] = "1";
     }
   }
 #endif

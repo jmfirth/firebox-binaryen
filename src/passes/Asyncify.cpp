@@ -265,6 +265,13 @@
 //      room. The second run costs more than a third of the time of a link's
 //      transform; without it the module is about 2% larger.
 //
+//   --pass-arg=asyncify-firebox-optimize-before
+//
+//      Firebox (#Y8G): when optimizing, only merge the locals before the flow
+//      is instrumented, and clean up nothing after it. The code that Asyncify
+//      adds then stays, for an engine whose optimizer removes it. The merging
+//      must stay: without it flattening leaves a function thousands of locals.
+//
 //   --pass-arg=asyncify-memory@memory
 //      Picks which exported memory of the module to store and load data from
 //      and to (useful if the module contains multiple memories).
@@ -4669,6 +4676,7 @@ struct Asyncify : public Pass {
     auto secondaryMemory = hasArgument("asyncify-in-secondary-memory");
     auto propagateAddList = hasArgument("asyncify-propagate-addlist");
     auto optimizeOnce = hasArgument("asyncify-firebox-optimize-once");
+    auto optimizeBefore = hasArgument("asyncify-firebox-optimize-before");
 
     // Firebox #Q9M: the memory arguments are read whatever the module looks
     // like, and a value that cannot apply is refused rather than ignored.
@@ -4879,12 +4887,12 @@ struct Asyncify : public Pass {
     // the code as much as possible.
     {
       PassUtils::FilteredPassRunner runner(module, instrumentedFuncs);
-      if (optimize) {
+      if (optimize && !optimizeBefore) {
         runner.addDefaultFunctionOptimizationPasses();
       }
       runner.add(std::make_unique<AsyncifyLocals>(
         &analyzer, pointerType, asyncifyMemory));
-      if (optimize && !optimizeOnce) {
+      if (optimize && !optimizeOnce && !optimizeBefore) {
         runner.addDefaultFunctionOptimizationPasses();
       }
       runner.setIsNested(true);
