@@ -411,7 +411,7 @@ For more on how to optimize effectively, see
         losesItsProfile(wasm)) {
       Fatal() << "-fprofile-instr-generate and -fprofile-generate do not work "
                  "on this target yet: the program would write no usable "
-                 "profile. Use --coverage.";
+                 "profile. For C and C++, --coverage works.";
     }
 
     options.applyOptionsAfterParse(wasm);
