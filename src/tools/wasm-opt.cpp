@@ -112,6 +112,27 @@ static bool isInPlace(int argc, const char* argv[]) {
 }
 #endif
 
+// Firebox (#2VC): whether a program was built with -fprofile-instr-generate or
+// -fprofile-generate and would lose its profile without a word. Both put their
+// counters into data segments of these names, which --coverage does not use.
+// Today's compiler driver does not link the runtime that writes them out, so
+// the program would run and leave no file; at 64 bits the file is malformed
+// even with the runtime. A program that has a function to write its profile
+// with is let through at 32 bits. A module without names cannot be judged. This
+// goes when the compiler driver links the runtime.
+static bool losesItsProfile(Module& wasm) {
+  if (!wasm.getDataSegmentOrNull("__llvm_prf_cnts") ||
+      !wasm.getDataSegmentOrNull("__llvm_prf_data")) {
+    return false;
+  }
+  if (!wasm.memories.empty() && wasm.memories[0]->is64()) {
+    return true;
+  }
+  return !wasm.getFunctionOrNull("__llvm_profile_initialize") &&
+         !wasm.getFunctionOrNull("__llvm_profile_write_file") &&
+         !wasm.getFunctionOrNull("__llvm_profile_write_buffer");
+}
+
 //
 // main
 //
@@ -384,6 +405,13 @@ For more on how to optimize effectively, see
     } catch (std::bad_alloc&) {
       Fatal() << "error building module, std::bad_alloc (possibly invalid "
                  "request for silly amounts of memory)";
+    }
+
+    if (Path::getBaseName(argv[0]) == "fbx-transform" &&
+        losesItsProfile(wasm)) {
+      Fatal() << "-fprofile-instr-generate and -fprofile-generate do not work "
+                 "on this target yet: the program would write no usable "
+                 "profile. Use --coverage.";
     }
 
     options.applyOptionsAfterParse(wasm);
